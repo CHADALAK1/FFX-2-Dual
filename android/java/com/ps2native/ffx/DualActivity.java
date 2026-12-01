@@ -55,6 +55,7 @@ public class DualActivity extends SDLActivity {
     static native void nativeRouteMenu(boolean on);
     static native boolean nativeDumpRam(String path);
     static native int nativeFind(byte[] pattern, int from, int to);
+    static native void nativePoke(int addr, int size, int value);
 
     /** One quick press for the game, as a tap of a real controller: held two frames' worth, then a short gap. */
     static void press(int mask) throws InterruptedException {
@@ -156,6 +157,7 @@ public class DualActivity extends SDLActivity {
      *   press <button[+button...]> [ms]    hold, then let go and wait 150 ms (default hold 120 ms)
      *   wait <ms>
      *   dump <file>                        the game's main memory (32 MiB) into the files folder
+     *   poke <addr> <size> <value>         write to the game's memory (testing)
      */
     private void checkRemote() {
         if (remoteBusy) return;
@@ -188,6 +190,9 @@ public class DualActivity extends SDLActivity {
                             break;
                         case "wait":
                             Thread.sleep(Integer.parseInt(p[1]));
+                            break;
+                        case "poke":  // poke <addr> <size> <value>: for testing
+                            nativePoke(num(p[1]), num(p[2]), num(p[3]));
                             break;
                         case "dump":
                             log.append(line).append(nativeDumpRam(new File(dir, p[1]).getPath()) ? ": written\n" : ": failed\n");

@@ -110,6 +110,14 @@ JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeMenuRule(JNIEnv
 
 JNIEXPORT jboolean JNICALL Java_com_ps2native_ffx_DualActivity_nativeMenuOpen(JNIEnv *, jclass) { return menu_open() ? JNI_TRUE : JNI_FALSE; }
 
+// Writes size (1, 2 or 4) bytes of value at addr (remote control's poke, for testing, such as lowering HP to try a Potion).
+JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativePoke(JNIEnv *, jclass, jint addr, jint size, jint value) {
+    const std::uint32_t a = static_cast<std::uint32_t>(addr) & 0x1FFFFFFFu, n = static_cast<std::uint32_t>(size);
+    if ((n != 1 && n != 2 && n != 4) || a + n > ps2::kRamSize) return;
+    const std::uint32_t v = static_cast<std::uint32_t>(value);
+    std::memcpy(ps2::g_ram + a, &v, n);
+}
+
 // The first address in from..to where pattern starts, or -1 (finding a table the game loaded, such as FFX's item names).
 JNIEXPORT jint JNICALL Java_com_ps2native_ffx_DualActivity_nativeFind(JNIEnv *env, jclass, jbyteArray pattern, jint from, jint to) {
     const jsize n = env->GetArrayLength(pattern);

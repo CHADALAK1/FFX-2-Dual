@@ -36,6 +36,10 @@ final class FfxMenu extends FrameLayout {
     static final int CHAR_BASE = 0x31B8B4, CHAR_SIZE = 0x94, GIL = 0x31A028, PLAY_SECONDS = 0x31639C;
     static final int INV_IDS = 0x31A1AC, INV_COUNTS = 0x31A3AC, INV_SLOTS = 112, ITEM_FIRST = 0x2000;
     static final int MENU_CURSOR = 0x67F9A8;
+    // the game's own menu, for using an item through it: open flag, screen state (26 = Item), list or tabs, tab cursor, list cursor
+    // row/column, the target pop-up's open flag and cursor, and the order the party is listed in (character numbers, 0xFF after)
+    static final int MENU_OPEN = 0x320770, MENU_STATE = 0x323B7C, ITEM_IN_LIST = 0x67E74D, ITEM_TAB = 0x67E750, ITEM_ROW = 0x67E6B8,
+            ITEM_COL = 0x67E6C8, TARGET_OPEN = 0x67E6B5, TARGET_CURSOR = 0x67E7E8, PARTY_ORDER = 0x67F860;
     // in a character block
     static final int HP = 0x14, MP = 0x18, HP_MAX = 0x1C, MP_MAX = 0x20, JOINED = 0x24, STATS = 0x27, OD = 0x31, OD_MAX = 0x32, SLV = 0x33;
     static final String[] NAMES = {"Tidus", "Yuna", "Auron", "Kimahri", "Wakka", "Lulu", "Rikku"};
@@ -65,6 +69,10 @@ final class FfxMenu extends FrameLayout {
     private int itemTableAt = -1, itemSearchTick = -100;
     private final List<TextView[]> itemCells = new ArrayList<>();
     private int itemSelected = -1;
+    private LinearLayout useBar;
+    private volatile boolean busy;  // an item is being used through the game's menu
+    private boolean opened;         // the game's menu opened for it
+    private boolean helpShowsItem;  // the help line shows the picked item's description (not a message)
     private final TextView[] statValues = new TextView[STAT_NAMES.length + 4];
 
     FfxMenu(Context context, Host host) {
@@ -156,6 +164,12 @@ final class FfxMenu extends FrameLayout {
             }
             itemGrid.addView(r);
         }
+        useBar = new LinearLayout(context);
+        useBar.setOrientation(LinearLayout.HORIZONTAL);
+        useBar.setGravity(Gravity.CENTER_VERTICAL);
+        useBar.setPadding(0, 10, 0, 0);
+        itemPage.addView(useBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 86));
+        useBar.setVisibility(View.GONE);
         body.addView(itemPage);
 
         // the status page: a tab per party member, then the numbers
@@ -423,8 +437,12 @@ final class FfxMenu extends FrameLayout {
         home.setVisibility(which == 0 ? View.VISIBLE : View.GONE);
         itemPage.setVisibility(which == CMD_ITEM ? View.VISIBLE : View.GONE);
         statusPage.setVisibility(which == CMD_STATUS ? View.VISIBLE : View.GONE);
-        help.setText(which == CMD_ITEM ? "Tap an item to see what it does." : which == CMD_STATUS ? "Tap a name to see that character." : "Select a command.");
+        help.setText(which == CMD_ITEM ? "Tap an item, then who to use it on." : which == CMD_STATUS ? "Tap a name to see that character." : "Select a command.");
         if (which == CMD_STATUS) rebuildTabs();
+        if (which != CMD_ITEM) {
+            itemSelected = -1;
+            useBar.setVisibility(View.GONE);
+        }
         refresh();
     }
 
@@ -494,8 +512,131 @@ final class FfxMenu extends FrameLayout {
     }
 
     private void selectItem(int slot) {
+        if (busy) return;
         itemSelected = slot;
+        helpShowsItem = true;
         refreshItems();
+        rebuildUseBar();
+    }
+
+    /** "Use on" and a button per party member, under the list, while an item is picked. */
+    private void rebuildUseBar() {
+        useBar.removeAllViews();
+        if (itemSelected < 0) {
+            useBar.setVisibility(View.GONE);
+            return;
+        }
+        int id = u16(read(INV_IDS + itemSelected * 2, 2), 0), count = read(INV_COUNTS + itemSelected, 1)[0] & 0xFF;
+        if (id == 0xFF || id == 0xFFFF || count == 0) {
+            useBar.setVisibility(View.GONE);
+            return;
+        }
+        TextView label = text("Use on", 17, DIM, false);
+        label.setPadding(6, 0, 18, 0);
+        useBar.addView(label);
+        for (int i = 0; i < NAMES.length; ++i) {
+            if (cards[i].getVisibility() != View.VISIBLE) continue;
+            final int who = i, slot = itemSelected;
+            TextView b = text(NAMES[i], 18, TEXT, true);
+            b.setGravity(Gravity.CENTER);
+            b.setBackground(panel(CMD_TOP, CMD_BOTTOM, GOLD, 12));
+            b.setOnClickListener(v -> useItem(slot, who));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            lp.setMargins(4, 0, 4, 0);
+            useBar.addView(b, lp);
+        }
+        useBar.setVisibility(View.VISIBLE);
+    }
+
+    /** Waits up to ms for the value at addr to be value. */
+    private static boolean waitFor(int addr, int size, int value, int ms) throws InterruptedException {
+        for (int t = 0; t < ms; t += 50) {
+            if (DualActivity.peek1(addr, size) == value) return true;
+            Thread.sleep(50);
+        }
+        return DualActivity.peek1(addr, size) == value;
+    }
+
+    /** Moves a cursor (read at addr) to target with presses of less/more, checking where it got to; true when it is there. */
+    private static boolean moveTo(int addr, int size, int target, int less, int more) throws InterruptedException {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            int at = DualActivity.peek1(addr, size);
+            if (at == target) return true;
+            for (int k = 0; k < Math.abs(target - at) && k < 64; ++k) DualActivity.press(target > at ? more : less);
+            Thread.sleep(80);
+        }
+        return DualActivity.peek1(addr, size) == target;
+    }
+
+    /**
+     * Uses the item in inventory slot `slot` on character `who` the way a player would: the game's menu opens, Item, the item, the
+     * character in the target pop-up, confirm, and the menu closes again. The game does the rest (how much it heals, whether the item
+     * can be used here at all), so this is right for every item and does nothing in battle, where the menu cannot be opened.
+     */
+    private void useItem(final int slot, final int who) {
+        if (busy) return;
+        busy = true;
+        helpShowsItem = false;
+        final int id = u16(read(INV_IDS + slot * 2, 2), 0);
+        final String item = itemName(id), name = NAMES[who];
+        final int before = read(INV_COUNTS + slot, 1)[0] & 0xFF;
+        help.setText("Using " + item + " on " + name + "...");
+        host.presses().execute(() -> {
+            String result;
+            try {
+                if (driveItemMenu(slot, who, before)) result = "Used " + item + " on " + name + ".";
+                else if (!opened) result = "Items can not be used right now.";
+                else result = item + " can not be used on " + name + " here.";
+            } catch (InterruptedException e) {
+                result = "";
+            }
+            try {
+                for (int i = 0; i < 6 && DualActivity.peek1(MENU_OPEN, 1) != 0; ++i) {  // back out of the game's menu
+                    DualActivity.press(DualActivity.CIRCLE);
+                    Thread.sleep(250);
+                }
+            } catch (InterruptedException ignored) {
+            }
+            final String text = result;
+            post(() -> {
+                busy = false;
+                help.setText(text);
+                refreshItems();
+                rebuildUseBar();
+            });
+        });
+    }
+
+    private boolean driveItemMenu(int slot, int who, int before) throws InterruptedException {
+        opened = false;
+        if (DualActivity.peek1(MENU_OPEN, 1) == 0) {
+            DualActivity.press(DualActivity.TRIANGLE);
+            if (!waitFor(MENU_OPEN, 1, 1, 3000)) return false;
+            Thread.sleep(450);  // the menu's opening animation
+        }
+        opened = true;
+        if (!moveTo(MENU_CURSOR, 1, CMD_ITEM, DualActivity.UP, DualActivity.DOWN)) return false;
+        DualActivity.press(DualActivity.CROSS);
+        if (!waitFor(MENU_STATE, 1, 26, 2500)) return false;
+        Thread.sleep(300);
+        if (DualActivity.peek1(ITEM_IN_LIST, 1) != 1) {  // on the tabs: Use, then into the list
+            if (!moveTo(ITEM_TAB, 1, 0, DualActivity.LEFT, DualActivity.RIGHT)) return false;
+            DualActivity.press(DualActivity.CROSS);
+            if (!waitFor(ITEM_IN_LIST, 1, 1, 1500)) return false;
+            Thread.sleep(200);
+        }
+        if (!moveTo(ITEM_ROW, 2, slot / 2, DualActivity.UP, DualActivity.DOWN)) return false;
+        if (!moveTo(ITEM_COL, 2, slot % 2, DualActivity.LEFT, DualActivity.RIGHT)) return false;
+        DualActivity.press(DualActivity.CROSS);
+        if (waitFor(TARGET_OPEN, 1, 1, 1200)) {  // the target pop-up: the character's row in the menu's party order
+            byte[] order = read(PARTY_ORDER, 8);
+            int row = -1;
+            for (int i = 0; i < order.length && (order[i] & 0xFF) != 0xFF; ++i) if ((order[i] & 0xFF) == who) row = i;
+            if (row < 0 || !moveTo(TARGET_CURSOR, 1, row, DualActivity.UP, DualActivity.DOWN)) return false;
+            DualActivity.press(DualActivity.CROSS);
+        }
+        Thread.sleep(700);
+        return (read(INV_COUNTS + slot, 1)[0] & 0xFF) < before;
     }
 
     // ------------------------------------------------------------------------------------------------ every 100 ms
@@ -547,7 +688,7 @@ final class FfxMenu extends FrameLayout {
             cell[1].setText(empty ? "" : String.valueOf(n));
             View box = (View) cell[0].getParent();
             box.setBackground(slot == itemSelected && !empty ? panel(Color.rgb(90, 110, 180), Color.rgb(50, 66, 130), GOLD, 10) : panel(PANEL_TOP, PANEL_BOTTOM, RIM, 10));
-            if (slot == itemSelected) {
+            if (slot == itemSelected && helpShowsItem) {
                 int k = id - ITEM_FIRST;
                 help.setText(empty ? "" : itemDescs != null && k >= 0 && k < itemDescs.length ? itemDescs[k] : itemName(id));
             }
