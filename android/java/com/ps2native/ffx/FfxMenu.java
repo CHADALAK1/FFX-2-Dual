@@ -53,6 +53,11 @@ final class FfxMenu extends FrameLayout {
     // learned abilities: a bitfield at +0x36 of the character block; ability n (entry n of the game's command table, Delay Attack
     // first) is bit n + 6, the first six bits being the commands before it (checked in the game's own Ability screen)
     static final int LEARNED = 0x36, LEARNED_FIRST_BIT = 6, LEARNED_BITS = 78;
+    // battle (found from RAM dumps during a battle on the S.S. Winno): a block of the game's globals that is all zeros outside battle;
+    // +0xD1 is 4 while a command menu waits for input (0 during actions), +0xD8 whose turn it is, +0xDE the command cursor, +0xF0 a
+    // pointer to the active character's command list (command ids, 0x00FF after the last; names: command table entry id - 0x3000)
+    static final int BATTLE_READY = 0x3217D1, BATTLE_TURN = 0x3217D8, BATTLE_CURSOR = 0x3217DE, BATTLE_LIST = 0x3217F0;
+    static final int PAGE_BATTLE = 100;
     static final String[] ABILITY_GROUPS = {"Skill", "Special", "White Magic", "Black Magic"};
     static final int[] ABILITY_GROUP_START = {0, 16, 37, 59, 78};
 
@@ -87,6 +92,11 @@ final class FfxMenu extends FrameLayout {
     private String[] gearNames, autoAbilityNames, commandNames;
     private int tableSearchTick = -100;
     private String lastEquip = "", lastAbility = "";
+    private final LinearLayout battlePage, battleCommands;
+    private final TextView battleTitle;
+    private String[] battleNames;      // the command table from "Attack": entry k = command 0x3000 + k
+    private String battleKey = "";
+    private boolean inBattle;
 
     FfxMenu(Context context, Host host) {
         super(context);
@@ -245,6 +255,38 @@ final class FfxMenu extends FrameLayout {
         alp.setMargins(0, 10, 0, 0);
         abilityPage.addView(abilityScroll, alp);
         body.addView(abilityPage);
+
+        // the battle page: whose turn, that character's commands, and a pad for submenus and targets (shown on the main screen)
+        battlePage = new LinearLayout(context);
+        battlePage.setOrientation(LinearLayout.VERTICAL);
+        battleTitle = text("", 26, GOLD, true);
+        battleTitle.setPadding(8, 0, 0, 8);
+        battlePage.addView(battleTitle);
+        battleCommands = new LinearLayout(context);
+        battleCommands.setOrientation(LinearLayout.VERTICAL);
+        battlePage.addView(battleCommands, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout pad = new LinearLayout(context);
+        pad.setOrientation(LinearLayout.HORIZONTAL);
+        pad.setPadding(0, 10, 0, 0);
+        String[] padLabels = {"◀", "▲", "▼", "▶", "Confirm", "Back"};
+        int[] padButtons = {DualActivity.LEFT, DualActivity.UP, DualActivity.DOWN, DualActivity.RIGHT, DualActivity.CROSS, DualActivity.CIRCLE};
+        for (int i = 0; i < padLabels.length; ++i) {
+            final int button = padButtons[i];
+            TextView b = text(padLabels[i], 20, TEXT, true);
+            b.setGravity(Gravity.CENTER);
+            b.setBackground(panel(CMD_TOP, CMD_BOTTOM, i >= 4 ? GOLD : RIM, 12));
+            b.setOnClickListener(v -> host.presses().execute(() -> {
+                try {
+                    DualActivity.press(button);
+                } catch (InterruptedException ignored) {
+                }
+            }));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 90, i >= 4 ? 1.6f : 1f);
+            lp.setMargins(4, 0, 4, 0);
+            pad.addView(b, lp);
+        }
+        battlePage.addView(pad);
+        body.addView(battlePage);
 
         // the footer: play time and gil
         LinearLayout footer = new LinearLayout(context);
@@ -618,6 +660,68 @@ final class FfxMenu extends FrameLayout {
         }
     }
 
+    private void loadBattleNames() {
+        if (battleNames != null || ticks - tableSearchTick < 50) return;
+        tableSearchTick = ticks;
+        int at = DualActivity.nativeFind(join(encode("Attack"), new byte[]{0, 0x47, 0}, encode("Attack an enemy")), 0x100000, 0x2000000);
+        if (at >= 0) battleNames = strings(at, 60000, 0x140, 4);
+    }
+
+    private String battleCommand(int id) {
+        int k = id - 0x3000;
+        return battleNames != null && k >= 0 && k < battleNames.length && battleNames[k] != null ? battleNames[k] : String.format("#%04X", id);
+    }
+
+    /** The active character's commands as buttons; rebuilt when the turn, the list or the ready state changes. */
+    private void refreshBattle(int listAt) {
+        loadBattleNames();
+        final boolean ready = DualActivity.peek1(BATTLE_READY, 1) == 4;
+        final int turn = DualActivity.peek1(BATTLE_TURN, 1);
+        byte[] raw = read(listAt, 32);
+        final List<Integer> ids = new ArrayList<>();
+        for (int i = 0; i < 16; ++i) {
+            int id = u16(raw, i * 2);
+            if (id == 0xFF || id == 0xFFFF || id == 0) break;
+            ids.add(id);
+        }
+        String key = turn + ":" + ready + ":" + ids + (battleNames != null);
+        if (key.equals(battleKey)) return;
+        battleKey = key;
+        String who = turn >= 0 && turn < NAMES.length ? NAMES[turn] : "";
+        battleTitle.setText(ready ? who + "'s turn" : "Waiting...");
+        battleTitle.setTextColor(ready ? GOLD : DIM);
+        battleCommands.removeAllViews();
+        for (int i = 0; i < ids.size(); i += 2) {
+            LinearLayout r = new LinearLayout(getContext());
+            r.setOrientation(LinearLayout.HORIZONTAL);
+            for (int c = 0; c < 2; ++c) {
+                final int index = i + c;
+                TextView b = text(index < ids.size() ? battleCommand(ids.get(index)) : "", 22, ready ? TEXT : DIM, true);
+                b.setGravity(Gravity.CENTER_VERTICAL);
+                b.setPadding(28, 0, 12, 0);
+                if (index < ids.size()) {
+                    b.setBackground(panel(ready ? CMD_TOP : PANEL_BOTTOM, ready ? CMD_BOTTOM : INK, ready ? RIM : PANEL_BOTTOM, 14));
+                    if (ready) b.setOnClickListener(v -> chooseBattleCommand(index));
+                }
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                lp.setMargins(4, 4, 4, 4);
+                r.addView(b, lp);
+            }
+            battleCommands.addView(r, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        }
+    }
+
+    /** Moves the game's battle command cursor to `index` and confirms; what follows (a list, a target) is on the main screen. */
+    private void chooseBattleCommand(final int index) {
+        host.presses().execute(() -> {
+            try {
+                if (DualActivity.peek1(BATTLE_READY, 1) != 4) return;
+                if (moveTo(BATTLE_CURSOR, 1, index, DualActivity.UP, DualActivity.DOWN)) DualActivity.press(DualActivity.CROSS);
+            } catch (InterruptedException ignored) {
+            }
+        });
+    }
+
     private String itemName(int id) {
         int k = id - ITEM_FIRST;
         if (itemNames != null && k >= 0 && k < itemNames.length) return itemNames[k];
@@ -639,8 +743,11 @@ final class FfxMenu extends FrameLayout {
         statusPage.setVisibility(which == CMD_STATUS ? View.VISIBLE : View.GONE);
         equipPage.setVisibility(which == CMD_EQUIP ? View.VISIBLE : View.GONE);
         abilityPage.setVisibility(which == CMD_ABILITY ? View.VISIBLE : View.GONE);
+        battlePage.setVisibility(which == PAGE_BATTLE ? View.VISIBLE : View.GONE);
+        battleKey = "";
         lastEquip = lastAbility = "";
-        help.setText(which == CMD_ITEM ? "Tap an item, then who to use it on." : which == CMD_STATUS || which == CMD_EQUIP || which == CMD_ABILITY ? "Tap a name to see that character." : "Select a command.");
+        help.setText(which == CMD_ITEM ? "Tap an item, then who to use it on." : which == CMD_STATUS || which == CMD_EQUIP || which == CMD_ABILITY ? "Tap a name to see that character."
+                : which == PAGE_BATTLE ? "Tap a command. The pad moves through lists and targets on the main screen." : "Select a command.");
         if (which == CMD_STATUS) rebuildTabs(statusTabs);
         if (which == CMD_EQUIP) rebuildTabs(equipTabs);
         if (which == CMD_ABILITY) rebuildTabs(abilityTabs);
@@ -853,6 +960,13 @@ final class FfxMenu extends FrameLayout {
 
     void refresh() {
         ++ticks;
+        final int listAt = DualActivity.peek1(BATTLE_LIST, 4) & 0x1FFFFFFF;
+        final boolean battle = listAt != 0 && listAt < 0x2000000;
+        if (battle != inBattle) {
+            inBattle = battle;
+            show(battle ? PAGE_BATTLE : 0);
+        }
+        if (battle) refreshBattle(listAt);
         // the party: all seven blocks in one read
         byte[] chars = read(CHAR_BASE, CHAR_SIZE * NAMES.length);
         for (int i = 0; i < NAMES.length; ++i) {
