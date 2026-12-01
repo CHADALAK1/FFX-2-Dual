@@ -223,6 +223,13 @@ bool attach_gpu() {
         target.surface = info.info.wl.surface;
         break;
 #endif
+#if defined(__ANDROID__)
+    case SDL_SYSWM_ANDROID:
+        target.kind = ps2::WindowTarget::Android;
+        target.surface = info.info.android.window;  // the ANativeWindow of SDL's surface view
+        if (!target.surface) return false;
+        break;
+#endif
 #if defined(SDL_VIDEO_DRIVER_WINDOWS)
     case SDL_SYSWM_WINDOWS:
         target.kind = ps2::WindowTarget::Win32;
@@ -1877,6 +1884,11 @@ bool open_window(bool fullscreen) {
     Uint32 flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0u);
 #ifdef __APPLE__
     if (!std::getenv("PS2_SDL_RENDERER")) flags |= SDL_WINDOW_METAL;
+#endif
+#ifdef __ANDROID__
+    // SDL2 gives an Android window an EGL surface unless it is asked for Vulkan, and wgpu's Vulkan surface then fails with
+    // ERROR_NATIVE_WINDOW_IN_USE_KHR: one ANativeWindow takes one producer.
+    if (!std::getenv("PS2_SDL_RENDERER")) flags |= SDL_WINDOW_VULKAN;
 #endif
     g_game_title = ps2::os::env("PS2_WINDOW_TITLE");
     const std::string initial_title = g_game_title.empty() ? g_speed_title : g_game_title + "   |   " + g_speed_title;

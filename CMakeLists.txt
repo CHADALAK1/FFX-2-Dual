@@ -711,6 +711,23 @@ if(PS2_GENERATED)
         return()
     endif()
 
+    # Android: an app, not a program. SDL's Java activity loads libSDL2.so and libmain.so and calls SDL_main
+    # (host/android_main.cpp), which builds the command line and calls main() of host/main.cpp under another name.
+    # PS2_SDL2_SOURCE is an SDL2 source tree (its CMake builds the Android libSDL2.so). Without it: the headless program below.
+    set(PS2_SDL2_SOURCE "" CACHE PATH "SDL2 source tree for the Android app (libmain.so)")
+    if(ANDROID AND PS2_SDL2_SOURCE)
+        set(SDL_SHARED ON CACHE BOOL "" FORCE)
+        set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+        set(SDL_TEST OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${PS2_SDL2_SOURCE}" sdl2 EXCLUDE_FROM_ALL)
+        add_library(main SHARED host/main.cpp host/crash.cpp host/switch_file.cpp host/android_main.cpp
+            host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
+        set_source_files_properties(host/main.cpp PROPERTIES COMPILE_DEFINITIONS main=ps2_host_main)
+        target_compile_definitions(main PRIVATE PS2_WINDOW)
+        target_link_libraries(main PRIVATE ps2game ps2runtime SDL2::SDL2 log android)
+        return()
+    endif()
+
     add_executable(ps2run host/main.cpp host/crash.cpp host/switch_file.cpp)  # crash.cpp: the lines a crash writes to the log; switch_file.cpp: switches.txt
     target_link_libraries(ps2run PRIVATE ps2game ps2runtime)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")

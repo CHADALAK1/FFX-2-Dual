@@ -1,0 +1,69 @@
+// Android entry point. SDL's Java side (org.libsdl.app.SDLActivity) loads libmain.so and calls SDL_main with no useful
+// arguments, so this builds the command line the desktop runner gets from port.sh and hands it to the normal main()
+// (host/main.cpp, compiled with -Dmain=ps2_host_main for Android).
+//
+// Everything lives in the app's own external files folder, which needs no storage permission and which adb can write:
+//   /sdcard/Android/data/<package>/files/disc.iso    the player's own disc image (copied there once)
+//   /sdcard/Android/data/<package>/files/game.ps2    the memory card
+//   /sdcard/Android/data/<package>/files/logs/       the runner's logs (window runs keep a log in the game folder)
+
+#ifdef __ANDROID__
+
+#include <SDL.h>
+#include <android/log.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+int ps2_host_main(int argc, char **argv);
+
+namespace {
+
+bool exists(const std::string &path) {
+    struct stat st {};
+    return stat(path.c_str(), &st) == 0;
+}
+
+// A missing or unreadable disc image: say where it goes instead of failing quietly.
+void explain_missing_disc(const std::string &files) {
+    const std::string text =
+        "No disc image found.\n\nCopy your own disc image to:\n" + files + "/disc.iso\n\n"
+        "From a PC with adb:\nadb push disc.iso " + files + "/disc.iso";
+    __android_log_print(ANDROID_LOG_ERROR, "ps2run", "%s", text.c_str());
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "PS2 Native", text.c_str(), nullptr);
+}
+
+}  // namespace
+
+extern "C" int SDL_main(int, char **) {
+    const char *external = SDL_AndroidGetExternalStoragePath();  // creates the folder when it is not there yet
+    if (!external) {
+        __android_log_print(ANDROID_LOG_ERROR, "ps2run", "no external files folder: %s", SDL_GetError());
+        return 1;
+    }
+    const std::string files = external;
+    const std::string disc = files + "/disc.iso";
+    if (!exists(disc)) {
+        explain_missing_disc(files);
+        return 1;
+    }
+    chdir(files.c_str());  // relative paths the runner makes (logs, states) land in the files folder
+
+    // The runner's stderr is its log; on Android it would go nowhere, so it goes to a file next to the disc as well.
+    std::freopen((files + "/stderr.txt").c_str(), "w", stderr);
+    std::setvbuf(stderr, nullptr, _IOLBF, 0);
+
+    std::vector<std::string> args = {
+        "ps2run", "--disc", disc, "--fullscreen", "--game-dir", files, "--memcard", files + "/game.ps2",
+    };
+    std::vector<char *> argv;
+    for (std::string &a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    __android_log_print(ANDROID_LOG_INFO, "ps2run", "starting with disc %s", disc.c_str());
+    return ps2_host_main(static_cast<int>(args.size()), argv.data());
+}
+
+#endif
