@@ -45,7 +45,15 @@ final class FfxMenu extends FrameLayout {
     static final String[] NAMES = {"Tidus", "Yuna", "Auron", "Kimahri", "Wakka", "Lulu", "Rikku"};
     static final String[] STAT_NAMES = {"Strength", "Defense", "Magic", "Magic Def", "Agility", "Luck", "Evasion", "Accuracy"};
     static final String[] COMMANDS = {"Sphere Grid", "Item", "Ability", "Overdrive", "Equip", "Status", "Aeons", "Formation", "Config", "Help"};
+    static final int CMD_ABILITY = 2, CMD_EQUIP = 4;
     static final int CMD_ITEM = 1, CMD_STATUS = 5;  // the commands this menu shows itself; the rest open the game's menu
+    // gear: 22-byte entries from GEAR_BASE (+0 name id, +2 exists, +4 owner, +5 0 weapon / 1 armor, +11 slots, +14 four ability ids,
+    // 0x00FF for an empty slot); a character's weapon and armor are entry numbers at +0x25 and +0x26 of the character block (0xFF: none)
+    static final int GEAR_BASE = 0x31A77C, GEAR_SIZE = 22, WEAPON = 0x25, ARMOR = 0x26;
+    // learned abilities: a bitfield at +0x36 of the character block, bit n = entry n of the game's command table (Delay Attack first)
+    static final int LEARNED = 0x36, LEARNED_BITS = 78;
+    static final String[] ABILITY_GROUPS = {"Skill", "Special", "White Magic", "Black Magic"};
+    static final int[] ABILITY_GROUP_START = {0, 16, 37, 59, 78};
 
     // colours: deep blue panels, pale text, a gold accent
     static final int INK = Color.rgb(9, 16, 36), PANEL_TOP = Color.rgb(34, 58, 112), PANEL_BOTTOM = Color.rgb(18, 30, 66),
@@ -74,6 +82,10 @@ final class FfxMenu extends FrameLayout {
     private boolean opened;         // the game's menu opened for it
     private boolean helpShowsItem;  // the help line shows the picked item's description (not a message)
     private final TextView[] statValues = new TextView[STAT_NAMES.length + 4];
+    private final LinearLayout equipPage, equipTabs, equipBody, abilityPage, abilityTabs, abilityBody;
+    private String[] gearNames, autoAbilityNames, commandNames;
+    private int tableSearchTick = -100;
+    private String lastEquip = "", lastAbility = "";
 
     FfxMenu(Context context, Host host) {
         super(context);
@@ -124,7 +136,7 @@ final class FfxMenu extends FrameLayout {
             TextView b = text(COMMANDS[i], 19, TEXT, true);
             b.setGravity(Gravity.CENTER_VERTICAL);
             b.setPadding(26, 0, 12, 0);
-            b.setBackground(panel(CMD_TOP, CMD_BOTTOM, cmd == CMD_ITEM || cmd == CMD_STATUS ? GOLD : RIM, 12));
+            b.setBackground(panel(CMD_TOP, CMD_BOTTOM, isLive(cmd) ? GOLD : RIM, 12));
             b.setOnClickListener(v -> command(cmd));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
             lp.setMargins(0, 4, 0, 4);
@@ -206,6 +218,32 @@ final class FfxMenu extends FrameLayout {
         tlp.setMargins(0, 10, 0, 0);
         statusPage.addView(statusTable, tlp);
         body.addView(statusPage);
+
+        // the equip page: a tab per party member, then weapon and armor with their slots and abilities
+        equipPage = page("Equip");
+        equipTabs = new LinearLayout(context);
+        equipTabs.setOrientation(LinearLayout.HORIZONTAL);
+        equipPage.addView(equipTabs, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 76));
+        equipBody = new LinearLayout(context);
+        equipBody.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        elp.setMargins(0, 10, 0, 0);
+        equipPage.addView(equipBody, elp);
+        body.addView(equipPage);
+
+        // the ability page: a tab per party member, then the learned abilities by kind
+        abilityPage = page("Ability");
+        abilityTabs = new LinearLayout(context);
+        abilityTabs.setOrientation(LinearLayout.HORIZONTAL);
+        abilityPage.addView(abilityTabs, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 76));
+        ScrollView abilityScroll = new ScrollView(context);
+        abilityBody = new LinearLayout(context);
+        abilityBody.setOrientation(LinearLayout.VERTICAL);
+        abilityScroll.addView(abilityBody);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        alp.setMargins(0, 10, 0, 0);
+        abilityPage.addView(abilityScroll, alp);
+        body.addView(abilityPage);
 
         // the footer: play time and gil
         LinearLayout footer = new LinearLayout(context);
@@ -373,6 +411,8 @@ final class FfxMenu extends FrameLayout {
             else if (c == 0x46) s.append(',');
             else if (c == 0x47) s.append('-');
             else if (c == 0x48) s.append('.');
+            else if (c == 0x45) s.append('+');
+            else if (c == 0x3F) s.append('%');
         }
         return s.toString();
     }
@@ -418,6 +458,161 @@ final class FfxMenu extends FrameLayout {
         itemDescs = descs;
     }
 
+    /** Reads a table of zero-ended strings from the game's memory and keeps every `every`-th one, starting with the first. */
+    private static String[] strings(int at, int bytes, int count, int every) {
+        byte[] t = read(at, bytes);
+        String[] out = new String[count];
+        int i = 0;
+        for (int n = 0; n < count * every; ++n) {
+            int j = i;
+            while (j < t.length && t[j] != 0) ++j;
+            if (j >= t.length) break;  // past what was read: the rest stays null
+            if (n % every == 0) out[n / every] = text(t, i, j);
+            i = j + 1;
+        }
+        return out;
+    }
+
+    private static byte[] join(byte[]... parts) {
+        int n = 0;
+        for (byte[] p : parts) n += p.length;
+        byte[] out = new byte[n];
+        int at = 0;
+        for (byte[] p : parts) {
+            System.arraycopy(p, 0, out, at, p.length);
+            at += p.length;
+        }
+        return out;
+    }
+
+    /** The gear names (groups of seven names, one per character, then seven "-"), the auto-abilities and the commands
+     *  (name, "-", description, "-" each), found in the game's memory by their first entries. */
+    private void loadGearTables() {
+        if ((gearNames != null && autoAbilityNames != null && commandNames != null) || ticks - tableSearchTick < 50) return;
+        tableSearchTick = ticks;
+        final byte[] z = {0}, dash = {0, 0x47, 0};
+        if (gearNames == null) {
+            int at = DualActivity.nativeFind(join(encode("Caladbolg"), z, encode("Nirvana"), z, encode("Masamune")), 0x100000, 0x2000000);
+            if (at >= 0) gearNames = strings(at, 40000, 14 * 200, 1);
+        }
+        if (autoAbilityNames == null) {
+            int at = DualActivity.nativeFind(join(encode("Sensor"), dash), 0x100000, 0x2000000);
+            if (at >= 0) autoAbilityNames = strings(at, 24000, 0x120, 4);
+        }
+        if (commandNames == null) {
+            int at = DualActivity.nativeFind(join(encode("Delay Attack"), dash, encode("Delays action")), 0x100000, 0x2000000);
+            if (at >= 0) commandNames = strings(at, 16000, LEARNED_BITS, 4);
+        }
+    }
+
+    private String gearName(int nameId, int owner) {
+        int k = (nameId & 0xFF) * 14 + owner;
+        return gearNames != null && owner >= 0 && owner < 7 && k < gearNames.length && gearNames[k] != null ? gearNames[k] : "?";
+    }
+
+    private String autoAbility(int id) {
+        int k = id & 0xFFF;
+        return autoAbilityNames != null && k < autoAbilityNames.length && autoAbilityNames[k] != null ? autoAbilityNames[k] : String.format("#%04X", id);
+    }
+
+    /** One piece of gear on the equip page: its kind, its name, and a cell per slot (an ability or empty). */
+    private void addGear(String kind, int entry) {
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(26, 14, 26, 16);
+        box.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 14));
+        box.addView(text(kind, 14, GOLD, true));
+        if (entry == 0xFF) {
+            box.addView(text("Nothing equipped", 21, DIM, false));
+        } else {
+            byte[] e = read(GEAR_BASE + entry * GEAR_SIZE, GEAR_SIZE);
+            box.addView(text(gearName(u16(e, 0), e[4] & 0xFF), 23, TEXT, true));
+            int slots = Math.min(4, e[11] & 0xFF);
+            LinearLayout grid = new LinearLayout(getContext());
+            grid.setOrientation(LinearLayout.VERTICAL);
+            grid.setPadding(0, 8, 0, 0);
+            for (int row = 0; row < 2; ++row) {
+                LinearLayout r = new LinearLayout(getContext());
+                r.setOrientation(LinearLayout.HORIZONTAL);
+                for (int c = 0; c < 2; ++c) {
+                    int k = row * 2 + c;
+                    int id = u16(e, 14 + k * 2);
+                    String label = k >= slots ? "" : id == 0xFF || id == 0xFFFF ? "Empty slot" : autoAbility(id);
+                    TextView cell = text(label, 18, k >= slots ? DIM : id == 0xFF || id == 0xFFFF ? DIM : TEXT, false);
+                    cell.setGravity(Gravity.CENTER_VERTICAL);
+                    cell.setPadding(18, 0, 10, 0);
+                    if (k < slots) cell.setBackground(panel(Color.rgb(22, 34, 70), Color.rgb(14, 22, 48), RIM, 10));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 60, 1f);
+                    lp.setMargins(4, 4, 4, 4);
+                    r.addView(cell, lp);
+                }
+                grid.addView(r);
+            }
+            box.addView(grid);
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        lp.setMargins(0, 0, 0, 10);
+        equipBody.addView(box, lp);
+    }
+
+    private void refreshEquip(byte[] chars) {
+        loadGearTables();
+        int o = statusChar * CHAR_SIZE;
+        int weapon = chars[o + WEAPON] & 0xFF, armor = chars[o + ARMOR] & 0xFF;
+        byte[] w = weapon == 0xFF ? new byte[0] : read(GEAR_BASE + weapon * GEAR_SIZE, GEAR_SIZE);
+        byte[] a = armor == 0xFF ? new byte[0] : read(GEAR_BASE + armor * GEAR_SIZE, GEAR_SIZE);
+        String key = statusChar + ":" + weapon + ":" + armor + ":" + java.util.Arrays.toString(w) + java.util.Arrays.toString(a) + (gearNames != null) + (autoAbilityNames != null);
+        if (key.equals(lastEquip)) return;  // rebuilt only when something changed
+        lastEquip = key;
+        equipBody.removeAllViews();
+        addGear("Weapon", weapon);
+        addGear("Armor", armor);
+    }
+
+    private void refreshAbilities(byte[] chars) {
+        loadGearTables();
+        int o = statusChar * CHAR_SIZE;
+        StringBuilder bits = new StringBuilder();
+        for (int i = 0; i < 10; ++i) bits.append(chars[o + LEARNED + i] & 0xFF).append(',');
+        String key = statusChar + ":" + bits + (commandNames != null);
+        if (key.equals(lastAbility)) return;
+        lastAbility = key;
+        abilityBody.removeAllViews();
+        if (commandNames == null) {
+            abilityBody.addView(text("Reading the ability names...", 18, DIM, false));
+            return;
+        }
+        for (int g = 0; g < ABILITY_GROUPS.length; ++g) {
+            List<String> learned = new ArrayList<>();
+            for (int n = ABILITY_GROUP_START[g]; n < ABILITY_GROUP_START[g + 1]; ++n)
+                if ((chars[o + LEARNED + n / 8] >> (n % 8) & 1) != 0 && commandNames[n] != null) learned.add(commandNames[n]);
+            TextView head = text(ABILITY_GROUPS[g] + "  (" + learned.size() + ")", 16, GOLD, true);
+            head.setPadding(8, g == 0 ? 0 : 14, 0, 6);
+            abilityBody.addView(head);
+            for (int i = 0; i < learned.size(); i += 3) {
+                LinearLayout r = new LinearLayout(getContext());
+                r.setOrientation(LinearLayout.HORIZONTAL);
+                for (int c = 0; c < 3; ++c) {
+                    TextView cell = text(i + c < learned.size() ? learned.get(i + c) : "", 17, TEXT, false);
+                    cell.setSingleLine(true);
+                    cell.setEllipsize(TextUtils.TruncateAt.END);
+                    cell.setGravity(Gravity.CENTER_VERTICAL);
+                    cell.setPadding(16, 0, 8, 0);
+                    if (i + c < learned.size()) cell.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 10));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 56, 1f);
+                    lp.setMargins(4, 3, 4, 3);
+                    r.addView(cell, lp);
+                }
+                abilityBody.addView(r);
+            }
+            if (learned.isEmpty()) {
+                TextView none = text("None learned yet", 16, DIM, false);
+                none.setPadding(16, 0, 0, 0);
+                abilityBody.addView(none);
+            }
+        }
+    }
+
     private String itemName(int id) {
         int k = id - ITEM_FIRST;
         if (itemNames != null && k >= 0 && k < itemNames.length) return itemNames[k];
@@ -437,8 +632,13 @@ final class FfxMenu extends FrameLayout {
         home.setVisibility(which == 0 ? View.VISIBLE : View.GONE);
         itemPage.setVisibility(which == CMD_ITEM ? View.VISIBLE : View.GONE);
         statusPage.setVisibility(which == CMD_STATUS ? View.VISIBLE : View.GONE);
-        help.setText(which == CMD_ITEM ? "Tap an item, then who to use it on." : which == CMD_STATUS ? "Tap a name to see that character." : "Select a command.");
-        if (which == CMD_STATUS) rebuildTabs();
+        equipPage.setVisibility(which == CMD_EQUIP ? View.VISIBLE : View.GONE);
+        abilityPage.setVisibility(which == CMD_ABILITY ? View.VISIBLE : View.GONE);
+        lastEquip = lastAbility = "";
+        help.setText(which == CMD_ITEM ? "Tap an item, then who to use it on." : which == CMD_STATUS || which == CMD_EQUIP || which == CMD_ABILITY ? "Tap a name to see that character." : "Select a command.");
+        if (which == CMD_STATUS) rebuildTabs(statusTabs);
+        if (which == CMD_EQUIP) rebuildTabs(equipTabs);
+        if (which == CMD_ABILITY) rebuildTabs(abilityTabs);
         if (which != CMD_ITEM) {
             itemSelected = -1;
             useBar.setVisibility(View.GONE);
@@ -452,8 +652,8 @@ final class FfxMenu extends FrameLayout {
     }
 
     private void command(int cmd) {
-        if (cmd == CMD_ITEM || cmd == CMD_STATUS) {
-            if (cmd == CMD_STATUS) statusChar = firstJoined();
+        if (isLive(cmd)) {
+            if (cmd != CMD_ITEM && cards[statusChar].getVisibility() != View.VISIBLE) statusChar = firstJoined();
             show(cmd);
             return;
         }
@@ -492,8 +692,12 @@ final class FfxMenu extends FrameLayout {
         return 0;
     }
 
-    private void rebuildTabs() {
-        statusTabs.removeAllViews();
+    private static boolean isLive(int cmd) {
+        return cmd == CMD_ITEM || cmd == CMD_STATUS || cmd == CMD_EQUIP || cmd == CMD_ABILITY;
+    }
+
+    private void rebuildTabs(final LinearLayout tabs) {
+        tabs.removeAllViews();
         for (int i = 0; i < NAMES.length; ++i) {
             if (cards[i].getVisibility() != View.VISIBLE) continue;
             final int who = i;
@@ -502,12 +706,13 @@ final class FfxMenu extends FrameLayout {
             tab.setBackground(i == statusChar ? panel(GOLD, Color.rgb(200, 150, 60), GOLD, 12) : panel(CMD_TOP, CMD_BOTTOM, RIM, 12));
             tab.setOnClickListener(v -> {
                 statusChar = who;
-                rebuildTabs();
+                rebuildTabs(tabs);
+                lastEquip = lastAbility = "";
                 refresh();
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
             lp.setMargins(4, 0, 4, 0);
-            statusTabs.addView(tab, lp);
+            tabs.addView(tab, lp);
         }
     }
 
@@ -675,6 +880,8 @@ final class FfxMenu extends FrameLayout {
             for (int k = 0; k < STAT_NAMES.length; ++k) statValues[4 + k].setText(String.valueOf(chars[o + STATS + k] & 0xFF));
         }
         if (page == CMD_ITEM && ticks % 5 == 0) refreshItems();
+        if (page == CMD_EQUIP && ticks % 5 == 0) refreshEquip(chars);
+        if (page == CMD_ABILITY && ticks % 5 == 0) refreshAbilities(chars);
     }
 
     private void refreshItems() {
