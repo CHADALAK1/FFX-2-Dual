@@ -51,6 +51,14 @@ public class DualActivity extends SDLActivity {
     static native void nativeMenuRule(int addr, int size, int mask, int value);
     static native boolean nativeMenuOpen();
     static native void nativeRouteMenu(boolean on);
+    static native boolean nativeDumpRam(String path);
+
+    // Buttons held on the touch panel and buttons pressed by remote.txt, sent together.
+    private static volatile int touchHeld = 0, remoteHeld = 0;
+
+    static void sendButtons() {
+        nativeTouchButtons(touchHeld | remoteHeld);
+    }
 
     // PS2 pad bits (host/window.cpp)
     static final int SELECT = 1, START = 1 << 3, UP = 1 << 4, RIGHT = 1 << 5, DOWN = 1 << 6, LEFT = 1 << 7,
@@ -83,6 +91,7 @@ public class DualActivity extends SDLActivity {
         @Override
         public void run() {
             if (bottom != null && nativeReady) bottom.refresh();
+            if (nativeReady) checkRemote();
             handler.postDelayed(this, 100);
         }
     };
@@ -93,6 +102,94 @@ public class DualActivity extends SDLActivity {
         if (bottom != null) bottom.dismiss();
         bottom = null;
         super.onDestroy();
+    }
+
+    // ------------------------------------------------------------------------------------------------ remote control
+
+    private volatile boolean remoteBusy = false;
+
+    private static int buttonBits(String names) {
+        int mask = 0;
+        for (String n : names.toLowerCase().split("\\+")) {
+            switch (n) {
+                case "select": mask |= SELECT; break;
+                case "start": mask |= START; break;
+                case "up": mask |= UP; break;
+                case "right": mask |= RIGHT; break;
+                case "down": mask |= DOWN; break;
+                case "left": mask |= LEFT; break;
+                case "l1": mask |= L1; break;
+                case "r1": mask |= R1; break;
+                case "l2": mask |= L2; break;
+                case "r2": mask |= R2; break;
+                case "triangle": mask |= TRIANGLE; break;
+                case "circle": mask |= CIRCLE; break;
+                case "cross": mask |= CROSS; break;
+                case "square": mask |= SQUARE; break;
+                default: throw new IllegalArgumentException("unknown button " + n);
+            }
+        }
+        return mask;
+    }
+
+    /**
+     * remote.txt in the files folder (written over adb) is run once and then deleted; what happened goes to remote.log. Lines:
+     *   press <button[+button...]> [ms]    hold, then let go and wait 150 ms (default hold 120 ms)
+     *   wait <ms>
+     *   dump <file>                        the game's main memory (32 MiB) into the files folder
+     */
+    private void checkRemote() {
+        if (remoteBusy) return;
+        final File dir = getExternalFilesDir(null);
+        final File f = new File(dir, "remote.txt");
+        if (!f.exists()) return;
+        final List<String> lines = new ArrayList<>();
+        try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+            String line;
+            while ((line = r.readLine()) != null) lines.add(line.trim());
+        } catch (Exception e) {
+            return;
+        }
+        if (!f.delete()) return;
+        remoteBusy = true;
+        new Thread(() -> {
+            StringBuilder log = new StringBuilder();
+            for (String line : lines) {
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                String[] p = line.split("\\s+");
+                try {
+                    switch (p[0]) {
+                        case "press":
+                            remoteHeld = buttonBits(p[1]);
+                            sendButtons();
+                            Thread.sleep(p.length > 2 ? Integer.parseInt(p[2]) : 120);
+                            remoteHeld = 0;
+                            sendButtons();
+                            Thread.sleep(150);
+                            break;
+                        case "wait":
+                            Thread.sleep(Integer.parseInt(p[1]));
+                            break;
+                        case "dump":
+                            log.append(line).append(nativeDumpRam(new File(dir, p[1]).getPath()) ? ": written\n" : ": failed\n");
+                            continue;
+                        default:
+                            log.append(line).append(": unknown\n");
+                            continue;
+                    }
+                    log.append(line).append(": ok\n");
+                } catch (Exception e) {
+                    log.append(line).append(": ").append(e).append('\n');
+                }
+            }
+            remoteHeld = 0;
+            sendButtons();
+            try (java.io.FileWriter w = new java.io.FileWriter(new File(dir, "remote.log"))) {
+                w.write(log.toString());
+            } catch (Exception ignored) {
+            }
+            remoteBusy = false;
+        }, "remote").start();
     }
 
     // ------------------------------------------------------------------------------------------------ the config file
@@ -107,6 +204,22 @@ public class DualActivity extends SDLActivity {
     static final class Member {
         String name;
         int hp, hpMax, mp, mpMax, size = 4;
+        int ifAddr, ifSize, ifMask, ifValue;  // shown only while (value at ifAddr) & ifMask == ifValue (ifSize 0: always)
+        int nameAddr, nameLen;                // the name from memory (FFX text), when nameLen > 0
+    }
+
+    /** FFX's text bytes: 0x30-0x39 digits, 0x50-0x69 A-Z, 0x6A-0x83 a-z; 0x00 ends the text. */
+    static String ffxText(byte[] b) {
+        StringBuilder s = new StringBuilder();
+        for (byte x : b) {
+            int c = x & 0xFF;
+            if (c == 0) break;
+            if (c >= 0x30 && c <= 0x39) s.append((char) ('0' + c - 0x30));
+            else if (c >= 0x50 && c <= 0x69) s.append((char) ('A' + c - 0x50));
+            else if (c >= 0x6A && c <= 0x83) s.append((char) ('a' + c - 0x6A));
+            else if (c == 0x3A) s.append(' ');
+        }
+        return s.toString();
     }
 
     static final class Config {
@@ -126,7 +239,9 @@ public class DualActivity extends SDLActivity {
      *   title FINAL FANTASY X
      *   menu  <addr> <size 1|2|4> <mask> <value>                the game's menu is open while (value & mask) == value
      *   value <label> <addr> <size 1|2|4>                       a number in the header (Gil, ...)
-     *   member <name> <hp addr> <hp max addr> <mp addr> <mp max addr> [size]
+     *   member <name> <hp addr> <hp max addr> <mp addr> <mp max addr> [size=4] [if=addr:size:mask:value] [name=addr:length]
+     *          if=: the row shows only while the condition holds (a party member who has joined);
+     *          name=: the name is read from memory (FFX text) instead, when it is not empty
      */
     Config readConfig() {
         Config c = new Config();
@@ -164,7 +279,16 @@ public class DualActivity extends SDLActivity {
                             m.hpMax = num(p[3]);
                             m.mp = num(p[4]);
                             m.mpMax = num(p[5]);
-                            if (p.length > 6) m.size = num(p[6]);
+                            for (int k = 6; k < p.length; ++k) {  // size=<1|2|4>  if=<addr>:<size>:<mask>:<value>  name=<addr>:<length>
+                                String[] kv = p[k].split("=", 2);
+                                String[] fld = kv.length > 1 ? kv[1].split(":") : new String[0];
+                                switch (kv[0]) {
+                                    case "size": m.size = num(kv[1]); break;
+                                    case "if": m.ifAddr = num(fld[0]); m.ifSize = num(fld[1]); m.ifMask = num(fld[2]); m.ifValue = num(fld[3]); break;
+                                    case "name": m.nameAddr = num(fld[0]); m.nameLen = num(fld[1]); break;
+                                    default: if (kv.length == 1) m.size = num(kv[0]);
+                                }
+                            }
                             c.party.add(m);
                             break;
                         }
@@ -205,7 +329,8 @@ public class DualActivity extends SDLActivity {
         private final List<TextView[]> memberText = new ArrayList<>();
         private final List<ProgressBar[]> memberBars = new ArrayList<>();
         private final List<TextView> valueText = new ArrayList<>();
-        private int touchMask = 0;
+        private final List<View> memberRows = new ArrayList<>();
+        private final List<TextView> memberNames = new ArrayList<>();
 
         BottomScreen(Context context, Display display) {
             super(context, display);
@@ -295,18 +420,18 @@ public class DualActivity extends SDLActivity {
             b.setOnTouchListener((v, e) -> {
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        touchMask |= bit;
+                        touchHeld |= bit;
                         v.setAlpha(0.6f);
                         break;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
-                        touchMask &= ~bit;
+                        touchHeld &= ~bit;
                         v.setAlpha(1f);
                         break;
                     default:
                         return true;
                 }
-                nativeTouchButtons(touchMask);
+                sendButtons();
                 return true;
             });
             return b;
@@ -350,6 +475,8 @@ public class DualActivity extends SDLActivity {
             party.removeAllViews();
             memberText.clear();
             memberBars.clear();
+            memberRows.clear();
+            memberNames.clear();
             if (config.party.isEmpty()) {
                 TextView t = text("Live party data appears here once bottom_screen.txt describes it.", 18, DIM, false);
                 t.setGravity(Gravity.CENTER);
@@ -383,6 +510,8 @@ public class DualActivity extends SDLActivity {
                 party.addView(r, lp);
                 memberText.add(t);
                 memberBars.add(b);
+                memberRows.add(r);
+                memberNames.add(name);
             }
         }
 
@@ -398,7 +527,7 @@ public class DualActivity extends SDLActivity {
             live.setVisibility(nativeMenuOpen() ? View.GONE : View.VISIBLE);
             if (live.getVisibility() != View.VISIBLE) return;
 
-            int n = config.values.size() + config.party.size() * 4;
+            int n = config.values.size() + config.party.size() * 5;
             if (n == 0) return;
             int[] addrs = new int[n], sizes = new int[n], out = new int[n];
             int i = 0;
@@ -411,12 +540,22 @@ public class DualActivity extends SDLActivity {
                     addrs[i] = a;
                     sizes[i++] = m.size;
                 }
+                addrs[i] = m.ifAddr;  // the row's condition (0 bytes: none)
+                sizes[i++] = m.ifSize == 0 ? 4 : m.ifSize;
             }
             nativePeek(addrs, sizes, out);
             i = 0;
             for (TextView t : valueText) t.setText(String.valueOf(out[i++] & 0xFFFFFFFFL));
             for (int k = 0; k < memberText.size(); ++k) {
-                int hp = out[i++], hpMax = out[i++], mp = out[i++], mpMax = out[i++];
+                int hp = out[i++], hpMax = out[i++], mp = out[i++], mpMax = out[i++], cond = out[i++];
+                Member m = config.party.get(k);
+                boolean shown = m.ifSize == 0 || (cond & m.ifMask) == m.ifValue;
+                memberRows.get(k).setVisibility(shown ? View.VISIBLE : View.GONE);
+                if (!shown) continue;
+                if (m.nameLen > 0) {
+                    String name = ffxText(nativePeekBytes(m.nameAddr, m.nameLen));
+                    memberNames.get(k).setText(name.isEmpty() ? m.name : name);
+                }
                 memberText.get(k)[0].setText("HP  " + hp + " / " + hpMax);
                 memberText.get(k)[1].setText("MP  " + mp + " / " + mpMax);
                 memberBars.get(k)[0].setProgress(hpMax > 0 ? (int) (1000L * hp / hpMax) : 0);

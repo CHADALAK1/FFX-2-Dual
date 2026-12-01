@@ -16,8 +16,10 @@
 #include <android/native_window_jni.h>
 #include <jni.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
@@ -107,6 +109,20 @@ JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeMenuRule(JNIEnv
 }
 
 JNIEXPORT jboolean JNICALL Java_com_ps2native_ffx_DualActivity_nativeMenuOpen(JNIEnv *, jclass) { return menu_open() ? JNI_TRUE : JNI_FALSE; }
+
+// Writes the game's 32 MiB of main memory to path (remote control, for finding where a game keeps its values).
+JNIEXPORT jboolean JNICALL Java_com_ps2native_ffx_DualActivity_nativeDumpRam(JNIEnv *env, jclass, jstring path) {
+    const char *p = env->GetStringUTFChars(path, nullptr);
+    std::FILE *f = std::fopen(p, "wb");
+    bool ok = false;
+    if (f) {
+        ok = std::fwrite(ps2::g_ram, 1, ps2::kRamSize, f) == ps2::kRamSize;
+        ok = std::fclose(f) == 0 && ok;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "ps2run", "RAM dump %s: %s", p, ok ? "written" : "failed");
+    env->ReleaseStringUTFChars(path, p);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
 
 // Off: the game's menu stays on the main screen even when the rule says it is open.
 JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeRouteMenu(JNIEnv *, jclass, jboolean on) { g_route_enabled.store(on == JNI_TRUE); }
