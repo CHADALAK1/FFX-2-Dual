@@ -1048,7 +1048,11 @@ final class FfxMenu extends FrameLayout {
         // A battle is on from its first command prompt until no prompt has come for 15 s (the block is not cleared after a battle, so
         // only the prompt flag tells), and never while the field menu is open.
         final int listAt = DualActivity.peek1(BATTLE_LIST, 4) & 0x1FFFFFFF;
-        if (DualActivity.peek1(BATTLE_READY, 1) == 4 && listAt != 0 && listAt < 0x2000000) lastPromptTick = ticks;
+        final int prompt = DualActivity.peek1(BATTLE_READY, 1);
+        if (prompt == 4 && listAt != 0 && listAt < 0x2000000) lastPromptTick = ticks;
+        // an open list (Skill, Magic) keeps a battle that is already showing going, however long it stays open: the prompt flag is 0
+        // meanwhile. The list flag is 0 after a battle, so it never starts one by itself.
+        else if (prompt == 0 && lastPromptTick >= 0 && DualActivity.peek1(LIST_OPEN, 1) == 0x13) lastPromptTick = ticks;
         final boolean battle = lastPromptTick >= 0 && ticks - lastPromptTick < 150 && DualActivity.peek1(MENU_OPEN, 1) == 0;
         if (!battle) lastPromptTick = -1;
         if (battle != inBattle) {
