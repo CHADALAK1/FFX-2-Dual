@@ -5925,7 +5925,7 @@ bool attach_surface(const SurfaceTarget &target) {
     le[0].visibility = WGPUShaderStage_Fragment;
     le[0].buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
     le[1].binding = 1;
-    le[1].visibility = WGPUShaderStage_Fragment;
+    le[1].visibility = WGPUShaderStage_Fragment | WGPUShaderStage_Vertex;  // the vertex stage reads the crop
     le[1].buffer.type = WGPUBufferBindingType_Uniform;
     WGPUBindGroupLayoutDescriptor ld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     ld.entryCount = 2;
