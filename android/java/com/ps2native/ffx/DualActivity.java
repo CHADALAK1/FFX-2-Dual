@@ -14,6 +14,7 @@ import android.os.Looper;
 import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -30,6 +31,8 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
 import java.util.ArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.List;
 
 /**
@@ -221,11 +224,22 @@ public class DualActivity extends SDLActivity {
         return s.toString();
     }
 
+    /**
+     * A list on one of the game's menu screens that a tap picks from: while the screen state is `state`, a tap inside x0..x1 on row n
+     * (rows from y0, y step apart, in parts of the game picture's width and height) moves the cursor at cursorAddr to n and confirms.
+     */
+    static final class TapList {
+        int state, cursorAddr, cursorSize, count;  // count < 0: as many rows as party members are shown
+        float x0, x1, y0, step;
+    }
+
     static final class Config {
         String title = "FINAL FANTASY X";
         boolean menuRule = false;
         final List<Value> values = new ArrayList<>();
         final List<Member> party = new ArrayList<>();
+        int tapStateAddr, tapStateSize;  // the game's menu screen state (tapStateSize 0: none)
+        final List<TapList> tapLists = new ArrayList<>();
     }
 
     private static int num(String s) {
@@ -241,6 +255,10 @@ public class DualActivity extends SDLActivity {
      *   member <name> <hp addr> <hp max addr> <mp addr> <mp max addr> [size=4] [if=addr:size:mask:value] [name=addr:length]
      *          if=: the row shows only while the condition holds (a party member who has joined);
      *          name=: the name is read from memory (FFX text) instead, when it is not empty
+     *   tap_state <addr> <size>                                  the game's menu screen state, for tap_list
+     *   tap_list <state> <cursor addr> <cursor size> <count|party> <x0> <x1> <y0> <step>
+     *          on screen state <state>, a tap on row n of this list moves the cursor there and confirms (see TapList)
+     * While the game's menu is on the second screen, a tap elsewhere confirms, a long press goes back and a swipe presses the d-pad.
      */
     Config readConfig() {
         Config c = new Config();
@@ -291,6 +309,23 @@ public class DualActivity extends SDLActivity {
                             c.party.add(m);
                             break;
                         }
+                        case "tap_state":
+                            c.tapStateAddr = num(p[1]);
+                            c.tapStateSize = num(p[2]);
+                            break;
+                        case "tap_list": {
+                            TapList t = new TapList();
+                            t.state = num(p[1]);
+                            t.cursorAddr = num(p[2]);
+                            t.cursorSize = num(p[3]);
+                            t.count = p[4].equals("party") ? -1 : num(p[4]);
+                            t.x0 = Float.parseFloat(p[5]);
+                            t.x1 = Float.parseFloat(p[6]);
+                            t.y0 = Float.parseFloat(p[7]);
+                            t.step = Float.parseFloat(p[8]);
+                            c.tapLists.add(t);
+                            break;
+                        }
                         default:
                             Log.w(TAG, "bottom_screen.txt: unknown line: " + line);
                     }
@@ -324,6 +359,98 @@ public class DualActivity extends SDLActivity {
         private TextView header;
         private LinearLayout values, party;
         private Config config;
+        private final ExecutorService presses = Executors.newSingleThreadExecutor();  // one tap's button presses after another
+        private float downX, downY;
+        private long downTime;
+
+        /** Presses buttons for the game, as a quick tap of a real controller would: held two frames' worth, then a short gap. */
+        private void press(int mask) throws InterruptedException {
+            remoteHeld = mask;
+            sendButtons();
+            Thread.sleep(70);
+            remoteHeld = 0;
+            sendButtons();
+            Thread.sleep(90);
+        }
+
+        private int peek1(int addr, int size) {
+            int[] out = new int[1];
+            nativePeek(new int[]{addr}, new int[]{size}, out);
+            return out[0];
+        }
+
+        /** Touches on the game's menu while it is on this screen: tap = pick (or confirm), long press = back, swipe = d-pad. */
+        private boolean onGameMenuTouch(View v, MotionEvent e) {
+            if (!nativeMenuOpen() || config == null) return false;
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = e.getX();
+                    downY = e.getY();
+                    downTime = e.getEventTime();
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    gesture(v.getWidth(), v.getHeight(), e.getX(), e.getY(), e.getEventTime() - downTime);
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        private void gesture(int width, int height, float x, float y, long ms) {
+            final float dx = x - downX, dy = y - downY;
+            if (Math.hypot(dx, dy) > 60) {  // a swipe: one press of the d-pad in its direction
+                final int dir = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? RIGHT : LEFT) : (dy > 0 ? DOWN : UP);
+                presses.execute(() -> { try { press(dir); } catch (InterruptedException ignored) { } });
+                return;
+            }
+            if (ms >= 500) {  // a long press: back
+                presses.execute(() -> { try { press(CIRCLE); } catch (InterruptedException ignored) { } });
+                return;
+            }
+            // where in the game picture (4:3, centred as host/gpu present it) the tap is, in parts of its width and height
+            final float aspect = 4f / 3f;
+            final float vw = Math.min(width, height * aspect), vh = vw / aspect;
+            final float u = (downX - (width - vw) / 2f) / vw, w = (downY - (height - vh) / 2f) / vh;
+            final Config c = config;
+            final int shownMembers = visibleMembers();
+            presses.execute(() -> {
+                try {
+                    TapList hit = null;
+                    int target = -1;
+                    if (c.tapStateSize > 0) {
+                        final int state = peek1(c.tapStateAddr, c.tapStateSize);
+                        for (TapList t : c.tapLists) {
+                            if (t.state != state || u < t.x0 || u > t.x1) continue;
+                            final int count = t.count < 0 ? shownMembers : t.count;
+                            final int row = Math.round((w - t.y0) / t.step);
+                            if (row >= 0 && row < count && Math.abs(w - (t.y0 + row * t.step)) <= t.step * 0.5f) {
+                                hit = t;
+                                target = row;
+                                break;
+                            }
+                        }
+                    }
+                    if (hit != null) {
+                        // move the cursor to the tapped row, check where it is, correct once, then confirm
+                        for (int attempt = 0; attempt < 2; ++attempt) {
+                            final int at = peek1(hit.cursorAddr, hit.cursorSize);
+                            if (at == target) break;
+                            final int n = Math.abs(target - at), dir = target > at ? DOWN : UP;
+                            for (int k = 0; k < n && k < 16; ++k) press(dir);
+                            Thread.sleep(60);
+                        }
+                    }
+                    press(CROSS);
+                } catch (InterruptedException ignored) {
+                }
+            });
+        }
+
+        private int visibleMembers() {
+            int n = 0;
+            for (View r : memberRows) if (r.getVisibility() == View.VISIBLE) ++n;
+            return n;
+        }
         private long configStamp = -1;
         private final List<TextView[]> memberText = new ArrayList<>();
         private final List<ProgressBar[]> memberBars = new ArrayList<>();
@@ -357,6 +484,7 @@ public class DualActivity extends SDLActivity {
                     nativeSecondSurface(null, 0, 0);
                 }
             });
+            gameMenu.setOnTouchListener(this::onGameMenuTouch);
             root.addView(gameMenu, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
             live = buildLiveMenu();
