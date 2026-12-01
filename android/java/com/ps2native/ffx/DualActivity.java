@@ -225,11 +225,18 @@ public class DualActivity extends SDLActivity {
     }
 
     /**
-     * A list on one of the game's menu screens that a tap picks from: while the screen state is `state`, a tap inside x0..x1 on row n
-     * (rows from y0, y step apart, in parts of the game picture's width and height) moves the cursor at cursorAddr to n and confirms.
+     * A grid on one of the game's menu screens that a tap picks from (a plain list is a grid of one column). While the screen state is
+     * `state` (and the condition holds, when there is one), a tap on visible row r, column c (rows from y0, `step` apart; columns share
+     * x0..x1 evenly; all in parts of the game picture's width and height) moves the cursors there and confirms. The row cursor counts
+     * from the top of the whole list, so the scroll position (the list's first visible row) is added to r.
      */
     static final class TapList {
-        int state, cursorAddr, cursorSize, count;  // count < 0: as many rows as party members are shown
+        int state;
+        int condAddr, condSize, condMask, condValue;  // condSize 0: no condition
+        int rowAddr, rowSize, colAddr, colSize;       // size 0: that cursor does not exist (one row, or one column)
+        int scrollAddr, scrollSize;                   // size 0: the list does not scroll
+        int cols = 1, rows;                           // rows < 0: as many rows as party members are shown
+        boolean moveOnly;                             // a list only to look at (FFX's key items): move the cursor, do not confirm
         float x0, x1, y0, step;
     }
 
@@ -258,6 +265,8 @@ public class DualActivity extends SDLActivity {
      *   tap_state <addr> <size>                                  the game's menu screen state, for tap_list
      *   tap_list <state> <cursor addr> <cursor size> <count|party> <x0> <x1> <y0> <step>
      *          on screen state <state>, a tap on row n of this list moves the cursor there and confirms (see TapList)
+     *   tap_grid <state> <cond addr:size:mask:value|-> <row addr:size|-> <col addr:size|-> <scroll addr:size|-> <cols> <rows|party>
+     *            <x0> <x1> <y0> <step> [move]          the same for a grid; the first line that matches wins; move: no confirm
      * While the game's menu is on the second screen, a tap elsewhere confirms, a long press goes back and a swipe presses the d-pad.
      */
     Config readConfig() {
@@ -313,16 +322,36 @@ public class DualActivity extends SDLActivity {
                             c.tapStateAddr = num(p[1]);
                             c.tapStateSize = num(p[2]);
                             break;
-                        case "tap_list": {
+                        case "tap_list": {  // tap_list <state> <cursor addr> <cursor size> <count|party> <x0> <x1> <y0> <step>
                             TapList t = new TapList();
                             t.state = num(p[1]);
-                            t.cursorAddr = num(p[2]);
-                            t.cursorSize = num(p[3]);
-                            t.count = p[4].equals("party") ? -1 : num(p[4]);
+                            t.rowAddr = num(p[2]);
+                            t.rowSize = num(p[3]);
+                            t.rows = p[4].equals("party") ? -1 : num(p[4]);
                             t.x0 = Float.parseFloat(p[5]);
                             t.x1 = Float.parseFloat(p[6]);
                             t.y0 = Float.parseFloat(p[7]);
                             t.step = Float.parseFloat(p[8]);
+                            c.tapLists.add(t);
+                            break;
+                        }
+                        case "tap_grid": {  // tap_grid <state> <cond|-> <row|-> <col|-> <scroll|-> <cols> <rows|party> <x0> <x1> <y0> <step>
+                            TapList t = new TapList();
+                            t.state = num(p[1]);
+                            if (!p[2].equals("-")) {
+                                String[] q = p[2].split(":");
+                                t.condAddr = num(q[0]); t.condSize = num(q[1]); t.condMask = num(q[2]); t.condValue = num(q[3]);
+                            }
+                            if (!p[3].equals("-")) { String[] q = p[3].split(":"); t.rowAddr = num(q[0]); t.rowSize = num(q[1]); }
+                            if (!p[4].equals("-")) { String[] q = p[4].split(":"); t.colAddr = num(q[0]); t.colSize = num(q[1]); }
+                            if (!p[5].equals("-")) { String[] q = p[5].split(":"); t.scrollAddr = num(q[0]); t.scrollSize = num(q[1]); }
+                            t.cols = num(p[6]);
+                            t.rows = p[7].equals("party") ? -1 : num(p[7]);
+                            t.x0 = Float.parseFloat(p[8]);
+                            t.x1 = Float.parseFloat(p[9]);
+                            t.y0 = Float.parseFloat(p[10]);
+                            t.step = Float.parseFloat(p[11]);
+                            t.moveOnly = p.length > 12 && p[12].equals("move");
                             c.tapLists.add(t);
                             break;
                         }
@@ -416,31 +445,39 @@ public class DualActivity extends SDLActivity {
             presses.execute(() -> {
                 try {
                     TapList hit = null;
-                    int target = -1;
+                    int row = -1, col = 0;
                     if (c.tapStateSize > 0) {
                         final int state = peek1(c.tapStateAddr, c.tapStateSize);
                         for (TapList t : c.tapLists) {
                             if (t.state != state || u < t.x0 || u > t.x1) continue;
-                            final int count = t.count < 0 ? shownMembers : t.count;
-                            final int row = Math.round((w - t.y0) / t.step);
-                            if (row >= 0 && row < count && Math.abs(w - (t.y0 + row * t.step)) <= t.step * 0.5f) {
-                                hit = t;
-                                target = row;
-                                break;
-                            }
+                            if (t.condSize > 0 && (peek1(t.condAddr, t.condSize) & t.condMask) != t.condValue) continue;
+                            final int count = t.rows < 0 ? shownMembers : t.rows;
+                            final int r = Math.round((w - t.y0) / t.step);
+                            if (r < 0 || r >= count || Math.abs(w - (t.y0 + r * t.step)) > t.step * 0.5f) continue;
+                            hit = t;
+                            row = r;
+                            col = Math.min(t.cols - 1, Math.max(0, (int) ((u - t.x0) / ((t.x1 - t.x0) / t.cols))));
+                            break;
                         }
                     }
                     if (hit != null) {
-                        // move the cursor to the tapped row, check where it is, correct once, then confirm
-                        for (int attempt = 0; attempt < 2; ++attempt) {
-                            final int at = peek1(hit.cursorAddr, hit.cursorSize);
-                            if (at == target) break;
-                            final int n = Math.abs(target - at), dir = target > at ? DOWN : UP;
-                            for (int k = 0; k < n && k < 16; ++k) press(dir);
+                        // where the cursors must go: the row counts from the top of the whole list
+                        final int targetRow = row + (hit.scrollSize > 0 ? peek1(hit.scrollAddr, hit.scrollSize) : 0);
+                        for (int attempt = 0; attempt < 2; ++attempt) {  // move, look where the cursors are, correct once
+                            boolean moved = false;
+                            if (hit.rowSize > 0) {
+                                final int at = peek1(hit.rowAddr, hit.rowSize);
+                                for (int k = 0; k < Math.abs(targetRow - at) && k < 16; ++k, moved = true) press(targetRow > at ? DOWN : UP);
+                            }
+                            if (hit.colSize > 0) {
+                                final int at = peek1(hit.colAddr, hit.colSize);
+                                for (int k = 0; k < Math.abs(col - at) && k < 16; ++k, moved = true) press(col > at ? RIGHT : LEFT);
+                            }
+                            if (!moved) break;
                             Thread.sleep(60);
                         }
                     }
-                    press(CROSS);
+                    if (hit == null || !hit.moveOnly) press(CROSS);
                 } catch (InterruptedException ignored) {
                 }
             });

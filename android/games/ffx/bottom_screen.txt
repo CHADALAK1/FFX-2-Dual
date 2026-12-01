@@ -16,3 +16,10 @@ member Rikku 0x31bc40 0x31bc48 0x31bc44 0x31bc4c size=4 if=0x31bc50:1:0xFF:0x11
 tap_state 0x323B7C 1
 tap_list 5 0x67F9A8 1 10 0.73 1.0 0.1344 0.0768
 tap_list 7 0x67F874 1 party 0.0 0.70 0.1559 0.1061
+# The Item screen (state 26), found 2026-12-01: 0x67E74D is 1 in the list and 0 on the tabs. The list has two columns and ten
+# visible rows: row cursor (from the top of the whole list) 0x67E6B8, column 0x67E6C8, first visible row 0x67E6A4.
+# The tabs (Use, Sort, Equipment, Key Items): cursor 0x67E750.
+# Key Items (the list with the tab cursor on 3) are only to look at: a tap moves the cursor and shows the description.
+tap_grid 26 0x67E74D:4:0xFF0000FF:0x03000001 0x67E6B8:2 0x67E6C8:2 0x67E6A4:2 2 10 0.06 0.97 0.2613 0.0770 move
+tap_grid 26 0x67E74D:1:0xFF:1 0x67E6B8:2 0x67E6C8:2 0x67E6A4:2 2 10 0.06 0.97 0.2613 0.0770
+tap_grid 26 0x67E74D:1:0xFF:0 - 0x67E750:1 - 4 1 0.16 0.87 0.116 0.06
