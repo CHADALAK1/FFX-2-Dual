@@ -97,6 +97,7 @@ final class FfxMenu extends FrameLayout {
     private String[] battleNames;      // the command table from "Attack": entry k = command 0x3000 + k
     private String battleKey = "";
     private boolean inBattle;
+    private int lastPromptTick = -1;  // when a battle command prompt was last seen
 
     FfxMenu(Context context, Host host) {
         super(context);
@@ -960,8 +961,12 @@ final class FfxMenu extends FrameLayout {
 
     void refresh() {
         ++ticks;
+        // A battle is on from its first command prompt until no prompt has come for 15 s (the block is not cleared after a battle, so
+        // only the prompt flag tells), and never while the field menu is open.
         final int listAt = DualActivity.peek1(BATTLE_LIST, 4) & 0x1FFFFFFF;
-        final boolean battle = listAt != 0 && listAt < 0x2000000;
+        if (DualActivity.peek1(BATTLE_READY, 1) == 4 && listAt != 0 && listAt < 0x2000000) lastPromptTick = ticks;
+        final boolean battle = lastPromptTick >= 0 && ticks - lastPromptTick < 150 && DualActivity.peek1(MENU_OPEN, 1) == 0;
+        if (!battle) lastPromptTick = -1;
         if (battle != inBattle) {
             inBattle = battle;
             show(battle ? PAGE_BATTLE : 0);
