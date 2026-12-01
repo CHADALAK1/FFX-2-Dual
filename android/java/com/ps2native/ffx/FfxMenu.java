@@ -61,9 +61,11 @@ final class FfxMenu extends FrameLayout {
     // the submenu (a Skill or Magic list, then the target): a block 0x100 after the command block; +0xC0 is not 0 while a list is
     // open (0x10 for Skill, 0x13 for Blk Magic; 0 when choosing a target and after a battle), +0xDC the first entry shown, +0xDE the cursor (an entry number; two entries a row)
     static final int LIST_OPEN = 0x3218C0, LIST_FIRST = 0x3218DC, LIST_CURSOR = 0x3218DE;
+    // 1 while a target is being chosen (after Attack or after a list entry; also for a moment as the action starts), else 0
+    static final int TARGETING = 0x3217BC;
     // where the game draws them, in parts of its picture: the list window (two columns, three rows) and the help line
-    static final float[] LIST_WINDOW = {0.0f, 0.80f, 0.64f, 0.18f}, HELP_LINE = {0.0f, 0.0f, 1.0f, 0.095f};
-    static final float LIST_ROW0 = 0.841f, LIST_ROW_STEP = 0.048f, LIST_COLUMN_SPLIT = 0.345f;
+    static final float[] LIST_WINDOW = {0.0f, 0.80f, 0.73f, 0.18f}, HELP_LINE = {0.0f, 0.0f, 1.0f, 0.095f};
+    static final float LIST_ROW0 = 0.841f, LIST_ROW_STEP = 0.048f, LIST_COLUMN_SPLIT = 0.40f;
     static final int VIEW_COMMANDS = 0, VIEW_LIST = 1, VIEW_TARGET = 2, VIEW_WAIT = 3;
     static final String[] ABILITY_GROUPS = {"Skill", "Special", "White Magic", "Black Magic"};
     static final int[] ABILITY_GROUP_START = {0, 16, 37, 59, 78};
@@ -757,7 +759,8 @@ final class FfxMenu extends FrameLayout {
         final boolean ready = DualActivity.peek1(BATTLE_READY, 1) == 4;
         final int turn = DualActivity.peek1(BATTLE_TURN, 1);
         final boolean listOpen = !ready && DualActivity.peek1(LIST_OPEN, 1) != 0;
-        setBattleView(ready ? VIEW_COMMANDS : listOpen ? VIEW_LIST : System.currentTimeMillis() < targetHintUntil ? VIEW_TARGET : VIEW_WAIT);
+        final boolean targeting = !ready && DualActivity.peek1(TARGETING, 1) == 1;
+        setBattleView(ready ? VIEW_COMMANDS : targeting ? VIEW_TARGET : listOpen ? VIEW_LIST : VIEW_WAIT);
         byte[] raw = read(listAt, 32);
         final List<Integer> ids = new ArrayList<>();
         for (int i = 0; i < 16; ++i) {
@@ -1052,7 +1055,8 @@ final class FfxMenu extends FrameLayout {
         if (prompt == 4 && listAt != 0 && listAt < 0x2000000) lastPromptTick = ticks;
         // an open list (Skill, Magic) keeps a battle that is already showing going, however long it stays open: the prompt flag is 0
         // meanwhile. The list flag is 0 after a battle, so it never starts one by itself.
-        else if (prompt == 0 && lastPromptTick >= 0 && DualActivity.peek1(LIST_OPEN, 1) != 0) lastPromptTick = ticks;
+        else if (prompt == 0 && lastPromptTick >= 0 && (DualActivity.peek1(LIST_OPEN, 1) != 0 || DualActivity.peek1(TARGETING, 1) == 1))
+            lastPromptTick = ticks;
         final boolean battle = lastPromptTick >= 0 && ticks - lastPromptTick < 150 && DualActivity.peek1(MENU_OPEN, 1) == 0;
         if (!battle) lastPromptTick = -1;
         if (battle != inBattle) {
