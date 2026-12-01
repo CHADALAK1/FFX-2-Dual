@@ -1766,6 +1766,14 @@ void set_second_route(bool (*route)()) {
 #endif
 }
 
+void set_second_crop(bool on, float x, float y, float w, float h, float top, float height) {
+#ifdef PS2_GPU
+    gpu::set_second_crop(on, x, y, w, h, top, height);
+#else
+    (void)on, (void)x, (void)y, (void)w, (void)h, (void)top, (void)height;
+#endif
+}
+
 void resize_window(std::uint32_t width, std::uint32_t height) {
 #ifdef PS2_GPU
     gpu::resize_surface(width, height);

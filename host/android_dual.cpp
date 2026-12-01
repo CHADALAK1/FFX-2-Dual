@@ -144,6 +144,13 @@ JNIEXPORT jboolean JNICALL Java_com_ps2native_ffx_DualActivity_nativeDumpRam(JNI
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
+// A part of the game's picture on the second screen too (the battle menu's list window): x, y, w, h in parts of the picture, drawn
+// at the top of the band top..top+height of the second screen (parts of its height). on = false stops it.
+JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeSecondCrop(JNIEnv *, jclass, jboolean on, jfloat x, jfloat y, jfloat w, jfloat h,
+                                                                         jfloat top, jfloat height) {
+    ps2::set_second_crop(on == JNI_TRUE, x, y, w, h, top, height);
+}
+
 // Off: the game's menu stays on the main screen even when the rule says it is open.
 JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeRouteMenu(JNIEnv *, jclass, jboolean on) { g_route_enabled.store(on == JNI_TRUE); }
 

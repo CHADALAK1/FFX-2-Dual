@@ -57,6 +57,9 @@ bool has_surface();
 // that the picture goes there instead of to the main surface.
 void set_second_window(void *window, std::uint32_t width, std::uint32_t height);
 void set_second_route(bool (*route)());
+// Also show a part of the picture on the second screen (x, y, w, h in parts of the picture), drawn at the top of a band (top, height
+// in parts of the second screen's height), while the pictures are not routed there; on = false stops it.
+void set_second_crop(bool on, float x, float y, float w, float h, float top, float height);
 bool present(const DisplaySource &src);
 std::uint32_t scale();
 void set_scale(std::uint32_t s);

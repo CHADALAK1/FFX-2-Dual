@@ -125,6 +125,7 @@ bool copy_frame(const DisplayRegs &regs, std::vector<std::uint32_t> &rgba, std::
 bool attach_window(int kind, void *display, std::uint64_t window, void *surface, const char *selector, std::uint32_t width, std::uint32_t height);
 void set_second_window(void *window, std::uint32_t width, std::uint32_t height);
 void set_second_route(bool (*route)());
+void set_second_crop(bool on, float x, float y, float w, float h, float top, float height);
 void resize_window(std::uint32_t width, std::uint32_t height);
 bool present();
 bool present(const DisplayRegs &regs);

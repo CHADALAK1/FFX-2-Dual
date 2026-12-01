@@ -1005,6 +1005,7 @@ bool attach_window(const WindowTarget &t) { return gs::attach_window(static_cast
 void resize_window(std::uint32_t width, std::uint32_t height) { gs::resize_window(width, height); }
 void set_second_window(void *window, std::uint32_t width, std::uint32_t height) { gs::set_second_window(window, width, height); }
 void set_second_route(bool (*route)()) { gs::set_second_route(route); }
+void set_second_crop(bool on, float x, float y, float w, float h, float top, float height) { gs::set_second_crop(on, x, y, w, h, top, height); }
 bool present_frame() { return gs::present(); }
 void read_switches() {
     kernel::g_trace_irq = std::getenv("PS2_TRACE_INTC") != nullptr;  // PS2_TRACE_INTC=1: the interrupt trace

@@ -58,6 +58,13 @@ final class FfxMenu extends FrameLayout {
     // pointer to the active character's command list (command ids, 0x00FF after the last; names: command table entry id - 0x3000)
     static final int BATTLE_READY = 0x3217D1, BATTLE_TURN = 0x3217D8, BATTLE_CURSOR = 0x3217DE, BATTLE_LIST = 0x3217F0;
     static final int PAGE_BATTLE = 100;
+    // the submenu (a Skill or Magic list, then the target): a block 0x100 after the command block; +0xC0 is 0x13 while a list is
+    // open (0 when choosing a target), +0xDC the first entry shown, +0xDE the cursor (an entry number; two entries a row)
+    static final int LIST_OPEN = 0x3218C0, LIST_FIRST = 0x3218DC, LIST_CURSOR = 0x3218DE;
+    // where the game draws them, in parts of its picture: the list window (two columns, three rows) and the help line
+    static final float[] LIST_WINDOW = {0.0f, 0.80f, 0.64f, 0.18f}, HELP_LINE = {0.0f, 0.0f, 1.0f, 0.095f};
+    static final float LIST_ROW0 = 0.841f, LIST_ROW_STEP = 0.048f, LIST_COLUMN_SPLIT = 0.345f;
+    static final int VIEW_COMMANDS = 0, VIEW_LIST = 1, VIEW_TARGET = 2, VIEW_WAIT = 3;
     static final String[] ABILITY_GROUPS = {"Skill", "Special", "White Magic", "Black Magic"};
     static final int[] ABILITY_GROUP_START = {0, 16, 37, 59, 78};
 
@@ -97,6 +104,12 @@ final class FfxMenu extends FrameLayout {
     private String[] battleNames;      // the command table from "Attack": entry k = command 0x3000 + k
     private String battleKey = "";
     private boolean inBattle;
+    private final LinearLayout column, helpBar;
+    private View cropWindow;              // see-through: the game's own window shows there (set_second_crop)
+    private LinearLayout battleContent;
+    private int battleView = -1;
+    private long targetHintUntil;         // a command or entry was just picked: a target choice probably follows
+    private float cropW, cropH;           // where the crop is drawn on this screen
     private int lastPromptTick = -1;  // when a battle command prompt was last seen
 
     FfxMenu(Context context, Host host) {
@@ -104,13 +117,13 @@ final class FfxMenu extends FrameLayout {
         this.host = host;
         setBackgroundColor(INK);
 
-        LinearLayout column = new LinearLayout(context);
+        column = new LinearLayout(context);
         column.setOrientation(LinearLayout.VERTICAL);
         column.setPadding(18, 14, 18, 14);
         addView(column, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // the help line
-        LinearLayout helpBar = new LinearLayout(context);
+        helpBar = new LinearLayout(context);
         helpBar.setOrientation(LinearLayout.VERTICAL);
         helpBar.setBackground(panel(INK, Color.rgb(26, 30, 46), RIM, 14));
         helpBar.setPadding(22, 8, 22, 10);
@@ -260,12 +273,22 @@ final class FfxMenu extends FrameLayout {
         // the battle page: whose turn, that character's commands, and a pad for submenus and targets (shown on the main screen)
         battlePage = new LinearLayout(context);
         battlePage.setOrientation(LinearLayout.VERTICAL);
+        cropWindow = new View(context);
+        cropWindow.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP) tapList(e.getX(), e.getY());
+            return true;
+        });
+        battlePage.addView(cropWindow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0));
+        battleContent = new LinearLayout(context);
+        battleContent.setOrientation(LinearLayout.VERTICAL);
+        battleContent.setBackgroundColor(INK);
+        battlePage.addView(battleContent, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         battleTitle = text("", 26, GOLD, true);
-        battleTitle.setPadding(8, 0, 0, 8);
-        battlePage.addView(battleTitle);
+        battleTitle.setPadding(8, 8, 0, 8);
+        battleContent.addView(battleTitle);
         battleCommands = new LinearLayout(context);
         battleCommands.setOrientation(LinearLayout.VERTICAL);
-        battlePage.addView(battleCommands, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        battleContent.addView(battleCommands, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         LinearLayout pad = new LinearLayout(context);
         pad.setOrientation(LinearLayout.HORIZONTAL);
         pad.setPadding(0, 10, 0, 0);
@@ -286,7 +309,7 @@ final class FfxMenu extends FrameLayout {
             lp.setMargins(4, 0, 4, 0);
             pad.addView(b, lp);
         }
-        battlePage.addView(pad);
+        battleContent.addView(pad);
         body.addView(battlePage);
 
         // the footer: play time and gil
@@ -673,11 +696,68 @@ final class FfxMenu extends FrameLayout {
         return battleNames != null && k >= 0 && k < battleNames.length && battleNames[k] != null ? battleNames[k] : String.format("#%04X", id);
     }
 
+    /** Which part of a battle menu is showing, and with it the crop on this screen: the list window, the help line, or none. */
+    private void setBattleView(int view) {
+        if (view == battleView) return;
+        battleView = view;
+        float[] part = view == VIEW_LIST ? LIST_WINDOW : view == VIEW_TARGET ? HELP_LINE : null;
+        if (part == null) {
+            DualActivity.nativeSecondCrop(false, 0, 0, 1, 1, 0, 1);
+            cropWindow.getLayoutParams().height = 0;
+            cropWindow.requestLayout();
+            setBackgroundColor(INK);
+            helpBar.setVisibility(View.VISIBLE);
+            column.setPadding(18, 14, 18, 14);
+            return;
+        }
+        // drawn across the full width at the very top of this screen, keeping its shape; the see-through window is made that tall
+        final int w = Math.max(1, getWidth()), h = Math.max(1, getHeight());
+        final float aspect = (4f / 3f) * part[2] / part[3];
+        cropW = w;
+        cropH = w / aspect;
+        DualActivity.nativeSecondCrop(true, part[0], part[1], part[2], part[3], 0f, Math.min(1f, (cropH + 4) / h));
+        helpBar.setVisibility(View.GONE);
+        column.setPadding(0, 0, 0, 14);
+        setBackgroundColor(Color.TRANSPARENT);
+        cropWindow.getLayoutParams().height = Math.round(cropH);
+        cropWindow.requestLayout();
+    }
+
+    /** A tap on the game's list window: the entry under it (row and column of the three rows shown), then the cursor goes there. */
+    private void tapList(float x, float y) {
+        if (battleView != VIEW_LIST || cropW <= 0 || cropH <= 0) return;
+        final float u = LIST_WINDOW[0] + x / cropW * LIST_WINDOW[2], v = LIST_WINDOW[1] + y / cropH * LIST_WINDOW[3];
+        final int row = Math.round((v - LIST_ROW0) / LIST_ROW_STEP);
+        if (row < 0 || row > 2) return;
+        final int col = u < LIST_COLUMN_SPLIT ? 0 : 1;
+        targetHintUntil = System.currentTimeMillis() + 8000;
+        host.presses().execute(() -> {
+            try {
+                if (DualActivity.peek1(LIST_OPEN, 1) != 0x13) return;
+                final int target = DualActivity.peek1(LIST_FIRST, 2) + row * 2 + col;
+                for (int attempt = 0; attempt < 3; ++attempt) {
+                    int at = DualActivity.peek1(LIST_CURSOR, 2);
+                    if (at == target) break;
+                    int rows = target / 2 - at / 2;
+                    for (int k = 0; k < Math.abs(rows) && k < 32; ++k) DualActivity.press(rows > 0 ? DualActivity.DOWN : DualActivity.UP);
+                    at = DualActivity.peek1(LIST_CURSOR, 2);
+                    int cols = target % 2 - at % 2;
+                    if (cols != 0) DualActivity.press(cols > 0 ? DualActivity.RIGHT : DualActivity.LEFT);
+                    Thread.sleep(80);
+                }
+                if (DualActivity.peek1(LIST_CURSOR, 2) == target) DualActivity.press(DualActivity.CROSS);
+            } catch (InterruptedException ignored) {
+            }
+        });
+    }
+
     /** The active character's commands as buttons; rebuilt when the turn, the list or the ready state changes. */
     private void refreshBattle(int listAt) {
         loadBattleNames();
         final boolean ready = DualActivity.peek1(BATTLE_READY, 1) == 4;
         final int turn = DualActivity.peek1(BATTLE_TURN, 1);
+        final boolean listOpen = !ready && DualActivity.peek1(LIST_OPEN, 1) == 0x13;
+        setBattleView(ready ? VIEW_COMMANDS : listOpen ? VIEW_LIST : System.currentTimeMillis() < targetHintUntil ? VIEW_TARGET : VIEW_WAIT);
         byte[] raw = read(listAt, 32);
         final List<Integer> ids = new ArrayList<>();
         for (int i = 0; i < 16; ++i) {
@@ -685,13 +765,15 @@ final class FfxMenu extends FrameLayout {
             if (id == 0xFF || id == 0xFFFF || id == 0) break;
             ids.add(id);
         }
-        String key = turn + ":" + ready + ":" + ids + (battleNames != null);
+        String key = turn + ":" + ready + ":" + battleView + ":" + ids + (battleNames != null);
         if (key.equals(battleKey)) return;
         battleKey = key;
         String who = turn >= 0 && turn < NAMES.length ? NAMES[turn] : "";
-        battleTitle.setText(ready ? who + "'s turn" : "Waiting...");
-        battleTitle.setTextColor(ready ? GOLD : DIM);
+        battleTitle.setText(ready ? who + "'s turn" : battleView == VIEW_LIST ? "Tap a name above"
+                : battleView == VIEW_TARGET ? "Choose a target: \u25C0 \u25B6, then Confirm" : "Waiting...");
+        battleTitle.setTextColor(ready || battleView == VIEW_LIST || battleView == VIEW_TARGET ? GOLD : DIM);
         battleCommands.removeAllViews();
+        if (!ready) return;  // a list or a target: the window above and the pad below
         for (int i = 0; i < ids.size(); i += 2) {
             LinearLayout r = new LinearLayout(getContext());
             r.setOrientation(LinearLayout.HORIZONTAL);
@@ -714,6 +796,7 @@ final class FfxMenu extends FrameLayout {
 
     /** Moves the game's battle command cursor to `index` and confirms; what follows (a list, a target) is on the main screen. */
     private void chooseBattleCommand(final int index) {
+        targetHintUntil = System.currentTimeMillis() + 8000;
         host.presses().execute(() -> {
             try {
                 if (DualActivity.peek1(BATTLE_READY, 1) != 4) return;
@@ -745,6 +828,7 @@ final class FfxMenu extends FrameLayout {
         equipPage.setVisibility(which == CMD_EQUIP ? View.VISIBLE : View.GONE);
         abilityPage.setVisibility(which == CMD_ABILITY ? View.VISIBLE : View.GONE);
         battlePage.setVisibility(which == PAGE_BATTLE ? View.VISIBLE : View.GONE);
+        if (which != PAGE_BATTLE) setBattleView(VIEW_COMMANDS);
         battleKey = "";
         lastEquip = lastAbility = "";
         help.setText(which == CMD_ITEM ? "Tap an item, then who to use it on." : which == CMD_STATUS || which == CMD_EQUIP || which == CMD_ABILITY ? "Tap a name to see that character."

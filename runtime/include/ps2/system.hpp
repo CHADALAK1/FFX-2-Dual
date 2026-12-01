@@ -149,6 +149,9 @@ void resize_window(std::uint32_t width, std::uint32_t height);
 // true the pictures go there and the main window keeps its last one.
 void set_second_window(void *window, std::uint32_t width, std::uint32_t height);
 void set_second_route(bool (*route)());
+// Show a part of the picture (x, y, w, h in parts of it) on the second screen as well, at the top of a band of it (top, height in
+// parts of its height); on = false stops it.
+void set_second_crop(bool on, float x, float y, float w, float h, float top, float height);
 bool present_frame();
 void init_graphics();
 void start_render_thread();

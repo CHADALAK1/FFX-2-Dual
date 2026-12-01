@@ -454,7 +454,7 @@ struct Job {
     WGPUBuffer data = nullptr, params = nullptr;
     bool measure = false, writes = false;  // writes: the job writes the arena, shape and parameter records first
     bool blit = false;                     // and before them present()'s picture parameters
-    std::uint32_t blit_words[8] = {};
+    std::uint32_t blit_words[12] = {};
     Arena arena;
     Words shapes;
     std::size_t shape_words = 0;
@@ -471,7 +471,7 @@ State *g_state = nullptr;  // made at the first hand-over and never freed (a det
 void drain();
 WGPUTexture g_present_texture = nullptr;  // present() sets it around submit(view): the texture the job presents and releases
 bool g_presented_async = false;           // the last submit() handed its picture over: the job presents it
-std::uint32_t g_blit[8] = {};             // present()'s picture parameters for the present pass, written by the next submit
+std::uint32_t g_blit[12] = {};             // present()'s picture parameters for the present pass, written by the next submit
 bool g_blit_pending = false;
 // 0 off, 1 everything on the submit thread, 2 the writes stay on the drawing thread. Off by default on Windows and macOS: on a laptop with Intel graphics it frees
 // the drawing thread but costs the emulation thread 1 to 2 ms a frame (two fast cores, now four busy threads), and Silent Hill 2, held by that
@@ -5968,14 +5968,14 @@ bool attach_surface(const SurfaceTarget &target) {
         std::fprintf(stderr, "[gpu] blit check against %s (%zu bytes)%s\n", path.c_str(), ref_text.size(), g_blit_ref ? "" : ": not made");
     }
     wgpuPipelineLayoutRelease(pipeline_layout);
-    g_blit_params = make_buffer(32, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+    g_blit_params = make_buffer(48, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
     WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
     be[0].binding = 0;
     be[0].buffer = g_scratch;
     be[0].size = WGPU_WHOLE_SIZE;
     be[1].binding = 1;
     be[1].buffer = g_blit_params;
-    be[1].size = 32;
+    be[1].size = 48;
     WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bd.layout = g_blit_layout;
     bd.entryCount = 2;
@@ -6163,7 +6163,7 @@ void set_scale(std::uint32_t new_scale) {
         be[0].size = WGPU_WHOLE_SIZE;
         be[1].binding = 1;
         be[1].buffer = g_blit_params;
-        be[1].size = 32;
+        be[1].size = 48;
         WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
         bd.layout = g_blit_layout;
         bd.entryCount = 2;
@@ -6182,7 +6182,7 @@ void set_scale(std::uint32_t new_scale) {
         const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
         const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
         const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
-        const std::uint32_t blit[8] = {g_last_src.width * g_scale, g_last_src.height * g_scale, current, previous, 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
+        const std::uint32_t blit[12] = {g_last_src.width * g_scale, g_last_src.height * g_scale, current, previous, 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options(), 0u, 0u, 0x3F800000u, 0x3F800000u};
         wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);
         ++g_field;
         g_have_previous = true;
@@ -6338,6 +6338,83 @@ struct Swap {
     }
 };
 
+
+// A part of the picture on the second screen as well (while the pictures are not routed there): the game keeps running on the main
+// screen and the second one shows, enlarged, one window of it, such as a battle menu's list. The part keeps its shape and is drawn
+// at the top of a band of the second screen (top and height in parts of its height).
+struct Crop {
+    bool on = false;
+    float x = 0, y = 0, w = 1, h = 1, top = 0, height = 1;
+};
+Crop g_crop;                           // guarded by g_mutex
+WGPUBuffer g_crop_params = nullptr;    // the present pass's parameters for it (a second copy, with the crop)
+
+void present_crop(const std::uint32_t *words) {
+    Crop c;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        c = g_crop;
+    }
+    if (!c.on || !g_surface || g_routed || c.w <= 0 || c.h <= 0) return;
+    post::drain();  // the main screen's picture is presented first; the picture memory still holds this picture
+    WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
+    wgpuSurfaceGetCurrentTexture(g_surface, &st);
+    if (st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal && st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) {
+        if (st.texture) wgpuTextureRelease(st.texture);
+        return;
+    }
+    const float W = static_cast<float>(g_surface_width), H = static_cast<float>(g_surface_height);
+    const float picture = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float aspect = picture * c.w / c.h;
+    const float band = std::max(1.0f, c.height * H);
+    const float vw = std::min(W, band * aspect), vh = vw / aspect;
+    std::uint32_t p[12];
+    std::memcpy(p, words, sizeof p);
+    p[5] = static_cast<std::uint32_t>(vw / c.w);  // the whole picture's size at this scale (the shader's sharpening reads it)
+    p[6] = static_cast<std::uint32_t>(vh / c.h);
+    const float rect[4] = {c.x, c.y, c.w, c.h};
+    std::memcpy(p + 8, rect, sizeof rect);
+    if (!g_crop_params) g_crop_params = make_buffer(48, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
+    wgpuQueueWriteBuffer(g_queue, g_crop_params, 0, p, sizeof p);
+    WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
+    be[0].binding = 0;
+    be[0].buffer = g_scratch;
+    be[0].size = WGPU_WHOLE_SIZE;
+    be[1].binding = 1;
+    be[1].buffer = g_crop_params;
+    be[1].size = 48;
+    WGPUBindGroupDescriptor bd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bd.layout = g_blit_layout;
+    bd.entryCount = 2;
+    bd.entries = be;
+    WGPUBindGroup group = wgpuDeviceCreateBindGroup(g_device, &bd);
+    WGPUTextureView view = wgpuTextureCreateView(st.texture, nullptr);
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
+    WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    color.view = view;
+    color.loadOp = WGPULoadOp_Clear;
+    color.storeOp = WGPUStoreOp_Store;
+    color.clearValue = WGPUColor{0.0, 0.0, 0.0, 1.0};
+    WGPURenderPassDescriptor rd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rd.colorAttachmentCount = 1;
+    rd.colorAttachments = &color;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
+    wgpuRenderPassEncoderSetViewport(rp, (W - vw) * 0.5f, std::min(c.top * H, H - vh), vw, vh, 0.0f, 1.0f);
+    wgpuRenderPassEncoderSetPipeline(rp, g_blit);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, group, 0, nullptr);
+    wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    wgpuRenderPassEncoderRelease(rp);
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(g_queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuCommandEncoderRelease(enc);
+    wgpuSurfacePresent(g_surface);
+    wgpuTextureViewRelease(view);
+    wgpuTextureRelease(st.texture);
+    wgpuBindGroupRelease(group);
+}
+
 }  // namespace second
 
 void set_second_window(void *window, std::uint32_t width, std::uint32_t height) {
@@ -6351,6 +6428,11 @@ void set_second_window(void *window, std::uint32_t width, std::uint32_t height) 
 }
 
 void set_second_route(bool (*route)()) { second::g_route.store(route, std::memory_order_release); }
+
+void set_second_crop(bool on, float x, float y, float w, float h, float top, float height) {
+    std::lock_guard<std::mutex> lock(second::g_mutex);
+    second::g_crop = {on, x, y, w, h, top, height};
+}
 
 bool present(const DisplaySource &src) {
     if (!g_surface) return false;
@@ -6413,7 +6495,7 @@ bool present(const DisplaySource &src) {
     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
     const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
-    const std::uint32_t blit[8] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
+    const std::uint32_t blit[12] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options(), 0u, 0u, 0x3F800000u, 0x3F800000u};
     post::drain();  // the last picture is presented before this one's acquire
     std::memcpy(post::g_blit, blit, sizeof blit);  // written by the next submit (its job with the submit thread), before the frame's other writes
     post::g_blit_pending = true;
@@ -6490,6 +6572,7 @@ bool present(const DisplaySource &src) {
         g_hitch_before[0] = g_hitch_now;
         g_hitch_now = HitchWork{};
     }
+    if (!to_second) second::present_crop(blit);
     log.picture();
     return true;
 }

@@ -12,6 +12,9 @@ struct Blit {
     out_width: u32,
     out_height: u32,
     options: u32,
+    // the part of the picture to draw (x, y, width, height in parts of it): 0, 0, 1, 1 for the whole picture; a second screen can
+    // show one part of it, such as a game's menu window (set_second_crop)
+    crop: vec4<f32>,
 }
 
 @group(0) @binding(0) var<storage, read> pixels: array<u32>;
@@ -27,7 +30,7 @@ fn vs(@builtin(vertex_index) i: u32) -> VertexOut {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     var o: VertexOut;
     o.position = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-    o.uv = vec2<f32>(p.x, 1.0 - p.y);
+    o.uv = blit.crop.xy + vec2<f32>(p.x, 1.0 - p.y) * blit.crop.zw;
     return o;
 }
 

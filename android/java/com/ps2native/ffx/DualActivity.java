@@ -56,6 +56,7 @@ public class DualActivity extends SDLActivity {
     static native boolean nativeDumpRam(String path);
     static native int nativeFind(byte[] pattern, int from, int to);
     static native void nativePoke(int addr, int size, int value);
+    static native void nativeSecondCrop(boolean on, float x, float y, float w, float h, float top, float height);
 
     /** One quick press for the game, as a tap of a real controller: held two frames' worth, then a short gap. */
     static void press(int mask) throws InterruptedException {
