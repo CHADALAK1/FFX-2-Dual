@@ -14,7 +14,6 @@ import android.os.Looper;
 import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -408,53 +407,7 @@ public class DualActivity extends SDLActivity {
             party.setPadding(0, 16, 0, 16);
             col.addView(party, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-            // the touch panel
-            col.addView(buildButtons(), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             return col;
-        }
-
-        private View button(String label, int bit, int fill) {
-            TextView b = text(label, 20, TEXT, true);
-            b.setGravity(Gravity.CENTER);
-            b.setBackground(box(fill, EDGE, 22));
-            b.setOnTouchListener((v, e) -> {
-                switch (e.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        touchHeld |= bit;
-                        v.setAlpha(0.6f);
-                        break;
-                    case MotionEvent.ACTION_UP:
-                    case MotionEvent.ACTION_CANCEL:
-                        touchHeld &= ~bit;
-                        v.setAlpha(1f);
-                        break;
-                    default:
-                        return true;
-                }
-                sendButtons();
-                return true;
-            });
-            return b;
-        }
-
-        private LinearLayout row(View... views) {
-            LinearLayout r = new LinearLayout(getContext());
-            r.setOrientation(LinearLayout.HORIZONTAL);
-            for (View v : views) {
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 96, 1f);
-                lp.setMargins(8, 8, 8, 8);
-                r.addView(v, lp);
-            }
-            return r;
-        }
-
-        private View buildButtons() {
-            LinearLayout grid = new LinearLayout(getContext());
-            grid.setOrientation(LinearLayout.VERTICAL);
-            grid.addView(row(button("Menu", TRIANGLE, PANEL), button("Confirm", CROSS, PANEL), button("Back", CIRCLE, PANEL), button("□", SQUARE, PANEL)));
-            grid.addView(row(button("◀", LEFT, PANEL), button("▲", UP, PANEL), button("▼", DOWN, PANEL), button("▶", RIGHT, PANEL)));
-            grid.addView(row(button("L1", L1, PANEL), button("R1", R1, PANEL), button("Select", SELECT, PANEL), button("Start", START, PANEL)));
-            return grid;
         }
 
         private void rebuild() {
