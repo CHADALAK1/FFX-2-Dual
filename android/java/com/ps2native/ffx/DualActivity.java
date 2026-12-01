@@ -54,6 +54,23 @@ public class DualActivity extends SDLActivity {
     static native boolean nativeMenuOpen();
     static native void nativeRouteMenu(boolean on);
     static native boolean nativeDumpRam(String path);
+    static native int nativeFind(byte[] pattern, int from, int to);
+
+    /** One quick press for the game, as a tap of a real controller: held two frames' worth, then a short gap. */
+    static void press(int mask) throws InterruptedException {
+        remoteHeld = mask;
+        sendButtons();
+        Thread.sleep(70);
+        remoteHeld = 0;
+        sendButtons();
+        Thread.sleep(90);
+    }
+
+    static int peek1(int addr, int size) {
+        int[] out = new int[1];
+        nativePeek(new int[]{addr}, new int[]{size}, out);
+        return out[0];
+    }
 
     // Buttons held on the touch panel and buttons pressed by remote.txt, sent together.
     private static volatile int touchHeld = 0, remoteHeld = 0;
@@ -196,33 +213,6 @@ public class DualActivity extends SDLActivity {
 
     // ------------------------------------------------------------------------------------------------ the config file
 
-    /** One value of the live menu: a label and where it is. */
-    static final class Value {
-        String label;
-        int addr, size;
-    }
-
-    /** One party member: name, and the addresses of HP, max HP, MP and max MP. */
-    static final class Member {
-        String name;
-        int hp, hpMax, mp, mpMax, size = 4;
-        int ifAddr, ifSize, ifMask, ifValue;  // shown only while (value at ifAddr) & ifMask == ifValue (ifSize 0: always)
-        int nameAddr, nameLen;                // the name from memory (FFX text), when nameLen > 0
-    }
-
-    /** FFX's text bytes: 0x30-0x39 digits, 0x50-0x69 A-Z, 0x6A-0x83 a-z; 0x00 ends the text. */
-    static String ffxText(byte[] b) {
-        StringBuilder s = new StringBuilder();
-        for (byte x : b) {
-            int c = x & 0xFF;
-            if (c == 0) break;
-            if (c >= 0x30 && c <= 0x39) s.append((char) ('0' + c - 0x30));
-            else if (c >= 0x50 && c <= 0x69) s.append((char) ('A' + c - 0x50));
-            else if (c >= 0x6A && c <= 0x83) s.append((char) ('a' + c - 0x6A));
-            else if (c == 0x3A) s.append(' ');
-        }
-        return s.toString();
-    }
 
     /**
      * A grid on one of the game's menu screens that a tap picks from (a plain list is a grid of one column). While the screen state is
@@ -241,10 +231,7 @@ public class DualActivity extends SDLActivity {
     }
 
     static final class Config {
-        String title = "FINAL FANTASY X";
         boolean menuRule = false;
-        final List<Value> values = new ArrayList<>();
-        final List<Member> party = new ArrayList<>();
         int tapStateAddr, tapStateSize;  // the game's menu screen state (tapStateSize 0: none)
         final List<TapList> tapLists = new ArrayList<>();
     }
@@ -283,41 +270,10 @@ public class DualActivity extends SDLActivity {
                 String[] p = line.split("\\s+");
                 try {
                     switch (p[0]) {
-                        case "title":
-                            c.title = line.substring(5).trim();
-                            break;
                         case "menu":
                             nativeMenuRule(num(p[1]), num(p[2]), num(p[3]), num(p[4]));
                             c.menuRule = true;
                             break;
-                        case "value": {
-                            Value v = new Value();
-                            v.label = p[1].replace('_', ' ');
-                            v.addr = num(p[2]);
-                            v.size = num(p[3]);
-                            c.values.add(v);
-                            break;
-                        }
-                        case "member": {
-                            Member m = new Member();
-                            m.name = p[1].replace('_', ' ');
-                            m.hp = num(p[2]);
-                            m.hpMax = num(p[3]);
-                            m.mp = num(p[4]);
-                            m.mpMax = num(p[5]);
-                            for (int k = 6; k < p.length; ++k) {  // size=<1|2|4>  if=<addr>:<size>:<mask>:<value>  name=<addr>:<length>
-                                String[] kv = p[k].split("=", 2);
-                                String[] fld = kv.length > 1 ? kv[1].split(":") : new String[0];
-                                switch (kv[0]) {
-                                    case "size": m.size = num(kv[1]); break;
-                                    case "if": m.ifAddr = num(fld[0]); m.ifSize = num(fld[1]); m.ifMask = num(fld[2]); m.ifValue = num(fld[3]); break;
-                                    case "name": m.nameAddr = num(fld[0]); m.nameLen = num(fld[1]); break;
-                                    default: if (kv.length == 1) m.size = num(kv[0]);
-                                }
-                            }
-                            c.party.add(m);
-                            break;
-                        }
                         case "tap_state":
                             c.tapStateAddr = num(p[1]);
                             c.tapStateSize = num(p[2]);
@@ -384,29 +340,11 @@ public class DualActivity extends SDLActivity {
 
     final class BottomScreen extends Presentation {
         private SurfaceView gameMenu;   // the game's own menu, while it is open
-        private LinearLayout live;      // the live menu, covering it otherwise
-        private TextView header;
-        private LinearLayout values, party;
+        private FfxMenu live;           // the live menu (FFX), covering it otherwise
         private Config config;
         private final ExecutorService presses = Executors.newSingleThreadExecutor();  // one tap's button presses after another
         private float downX, downY;
         private long downTime;
-
-        /** Presses buttons for the game, as a quick tap of a real controller would: held two frames' worth, then a short gap. */
-        private void press(int mask) throws InterruptedException {
-            remoteHeld = mask;
-            sendButtons();
-            Thread.sleep(70);
-            remoteHeld = 0;
-            sendButtons();
-            Thread.sleep(90);
-        }
-
-        private int peek1(int addr, int size) {
-            int[] out = new int[1];
-            nativePeek(new int[]{addr}, new int[]{size}, out);
-            return out[0];
-        }
 
         /** Touches on the game's menu while it is on this screen: tap = pick (or confirm), long press = back, swipe = d-pad. */
         private boolean onGameMenuTouch(View v, MotionEvent e) {
@@ -484,16 +422,9 @@ public class DualActivity extends SDLActivity {
         }
 
         private int visibleMembers() {
-            int n = 0;
-            for (View r : memberRows) if (r.getVisibility() == View.VISIBLE) ++n;
-            return n;
+            return live.joinedCount();
         }
         private long configStamp = -1;
-        private final List<TextView[]> memberText = new ArrayList<>();
-        private final List<ProgressBar[]> memberBars = new ArrayList<>();
-        private final List<TextView> valueText = new ArrayList<>();
-        private final List<View> memberRows = new ArrayList<>();
-        private final List<TextView> memberNames = new ArrayList<>();
 
         BottomScreen(Context context, Display display) {
             super(context, display);
@@ -524,161 +455,21 @@ public class DualActivity extends SDLActivity {
             gameMenu.setOnTouchListener(this::onGameMenuTouch);
             root.addView(gameMenu, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-            live = buildLiveMenu();
+            live = new FfxMenu(getContext(), () -> presses);
             root.addView(live, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             setContentView(root);
         }
 
-        private TextView text(String s, float sp, int color, boolean bold) {
-            TextView t = new TextView(getContext());
-            t.setText(s);
-            t.setTextSize(sp);
-            t.setTextColor(color);
-            if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
-            return t;
-        }
-
-        private LinearLayout buildLiveMenu() {
-            LinearLayout col = new LinearLayout(getContext());
-            col.setOrientation(LinearLayout.VERTICAL);
-            col.setBackgroundColor(BG);
-            col.setPadding(28, 20, 28, 20);
-
-            // header: the title (or the player's own picture, bottom_idle.png) and the values
-            LinearLayout top = new LinearLayout(getContext());
-            top.setOrientation(LinearLayout.HORIZONTAL);
-            top.setGravity(Gravity.CENTER_VERTICAL);
-            File picture = new File(getExternalFilesDir(null), "bottom_idle.png");
-            Bitmap bmp = picture.exists() ? BitmapFactory.decodeFile(picture.getPath()) : null;
-            if (bmp != null) {
-                ImageView image = new ImageView(getContext());
-                image.setImageBitmap(bmp);
-                image.setAdjustViewBounds(true);
-                image.setScaleType(ImageView.ScaleType.FIT_START);
-                top.addView(image, new LinearLayout.LayoutParams(0, 110, 1f));
-            } else {
-                header = text("", 22, TEXT, true);
-                header.setLetterSpacing(0.12f);
-                top.addView(header, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            }
-            values = new LinearLayout(getContext());
-            values.setOrientation(LinearLayout.HORIZONTAL);
-            top.addView(values);
-            col.addView(top, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-            // the party
-            party = new LinearLayout(getContext());
-            party.setOrientation(LinearLayout.VERTICAL);
-            party.setPadding(0, 16, 0, 16);
-            col.addView(party, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-            return col;
-        }
-
-        private void rebuild() {
-            if (header != null) header.setText(config.title);
-            values.removeAllViews();
-            valueText.clear();
-            for (Value v : config.values) {
-                LinearLayout cell = new LinearLayout(getContext());
-                cell.setOrientation(LinearLayout.VERTICAL);
-                cell.setGravity(Gravity.END);
-                cell.setPadding(28, 0, 0, 0);
-                cell.addView(text(v.label, 13, DIM, false));
-                TextView t = text("-", 22, TEXT, true);
-                cell.addView(t);
-                valueText.add(t);
-                values.addView(cell);
-            }
-            party.removeAllViews();
-            memberText.clear();
-            memberBars.clear();
-            memberRows.clear();
-            memberNames.clear();
-            if (config.party.isEmpty()) {
-                TextView t = text("Live party data appears here once bottom_screen.txt describes it.", 18, DIM, false);
-                t.setGravity(Gravity.CENTER);
-                party.addView(t, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-                return;
-            }
-            for (Member m : config.party) {
-                LinearLayout r = new LinearLayout(getContext());
-                r.setOrientation(LinearLayout.HORIZONTAL);
-                r.setGravity(Gravity.CENTER_VERTICAL);
-                r.setBackground(box(PANEL, EDGE, 16));
-                r.setPadding(22, 10, 22, 10);
-                TextView name = text(m.name, 20, TEXT, true);
-                r.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f));
-                TextView[] t = new TextView[2];
-                ProgressBar[] b = new ProgressBar[2];
-                for (int k = 0; k < 2; ++k) {
-                    LinearLayout cell = new LinearLayout(getContext());
-                    cell.setOrientation(LinearLayout.VERTICAL);
-                    cell.setPadding(14, 0, 14, 0);
-                    t[k] = text(k == 0 ? "HP" : "MP", 16, TEXT, false);
-                    b[k] = new ProgressBar(getContext(), null, android.R.attr.progressBarStyleHorizontal);
-                    b[k].setMax(1000);
-                    b[k].setProgressTintList(android.content.res.ColorStateList.valueOf(k == 0 ? HP : MP));
-                    cell.addView(t[k]);
-                    cell.addView(b[k], new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 14));
-                    r.addView(cell, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                }
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-                lp.setMargins(0, 6, 0, 6);
-                party.addView(r, lp);
-                memberText.add(t);
-                memberBars.add(b);
-                memberRows.add(r);
-                memberNames.add(name);
-            }
-        }
-
-        /** Every 100 ms: the config file (when it changed), the values, and which of the two layers shows. */
+        /** Every 100 ms: the config file (when it changed), which of the two layers shows, and the live menu. */
         void refresh() {
             File f = new File(getExternalFilesDir(null), "bottom_screen.txt");
             long stamp = f.exists() ? f.lastModified() : 0;
             if (config == null || stamp != configStamp) {
                 configStamp = stamp;
                 config = readConfig();
-                rebuild();
             }
             live.setVisibility(nativeMenuOpen() ? View.GONE : View.VISIBLE);
-            if (live.getVisibility() != View.VISIBLE) return;
-
-            int n = config.values.size() + config.party.size() * 5;
-            if (n == 0) return;
-            int[] addrs = new int[n], sizes = new int[n], out = new int[n];
-            int i = 0;
-            for (Value v : config.values) {
-                addrs[i] = v.addr;
-                sizes[i++] = v.size;
-            }
-            for (Member m : config.party) {
-                for (int a : new int[]{m.hp, m.hpMax, m.mp, m.mpMax}) {
-                    addrs[i] = a;
-                    sizes[i++] = m.size;
-                }
-                addrs[i] = m.ifAddr;  // the row's condition (0 bytes: none)
-                sizes[i++] = m.ifSize == 0 ? 4 : m.ifSize;
-            }
-            nativePeek(addrs, sizes, out);
-            i = 0;
-            for (TextView t : valueText) t.setText(String.valueOf(out[i++] & 0xFFFFFFFFL));
-            for (int k = 0; k < memberText.size(); ++k) {
-                int hp = out[i++], hpMax = out[i++], mp = out[i++], mpMax = out[i++], cond = out[i++];
-                Member m = config.party.get(k);
-                boolean shown = m.ifSize == 0 || (cond & m.ifMask) == m.ifValue;
-                memberRows.get(k).setVisibility(shown ? View.VISIBLE : View.GONE);
-                if (!shown) continue;
-                if (m.nameLen > 0) {
-                    String name = ffxText(nativePeekBytes(m.nameAddr, m.nameLen));
-                    memberNames.get(k).setText(name.isEmpty() ? m.name : name);
-                }
-                memberText.get(k)[0].setText("HP  " + hp + " / " + hpMax);
-                memberText.get(k)[1].setText("MP  " + mp + " / " + mpMax);
-                memberBars.get(k)[0].setProgress(hpMax > 0 ? (int) (1000L * hp / hpMax) : 0);
-                memberBars.get(k)[1].setProgress(mpMax > 0 ? (int) (1000L * mp / mpMax) : 0);
-            }
+            if (live.getVisibility() == View.VISIBLE) live.refresh();
         }
     }
 }

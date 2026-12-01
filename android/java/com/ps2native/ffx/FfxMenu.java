@@ -1,0 +1,556 @@
+package com.ps2native.ffx;
+
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+
+/**
+ * FINAL FANTASY X (USA, SLUS-20312) on the second screen: a menu laid out like the game's own (a help line, the party, the
+ * commands, play time and gil) that stays live while the game runs on the main screen. Item and Status are pages of this menu,
+ * read from the game's memory; the other commands open the game's real menu at that command (it is then shown on this screen and
+ * the game pauses, as it does on the console). Drawn with its own simple graphics; the names and texts come from the game's memory.
+ *
+ * Addresses (found from RAM dumps, ANDROID_PLAN.md): character blocks of 0x94 bytes from 0x31B8B4, gil 0x31A028, play time in
+ * seconds 0x31639C, inventory item ids 0x31A1AC (u16 x 112) and counts 0x31A3AC (u8 x 112), the item text table found by searching
+ * for Potion's entry, the main menu's cursor 0x67F9A8.
+ */
+final class FfxMenu extends FrameLayout {
+    static final int CHAR_BASE = 0x31B8B4, CHAR_SIZE = 0x94, GIL = 0x31A028, PLAY_SECONDS = 0x31639C;
+    static final int INV_IDS = 0x31A1AC, INV_COUNTS = 0x31A3AC, INV_SLOTS = 112, ITEM_FIRST = 0x2000;
+    static final int MENU_CURSOR = 0x67F9A8;
+    // in a character block
+    static final int HP = 0x14, MP = 0x18, HP_MAX = 0x1C, MP_MAX = 0x20, JOINED = 0x24, STATS = 0x27, OD = 0x31, OD_MAX = 0x32, SLV = 0x33;
+    static final String[] NAMES = {"Tidus", "Yuna", "Auron", "Kimahri", "Wakka", "Lulu", "Rikku"};
+    static final String[] STAT_NAMES = {"Strength", "Defense", "Magic", "Magic Def", "Agility", "Luck", "Evasion", "Accuracy"};
+    static final String[] COMMANDS = {"Sphere Grid", "Item", "Ability", "Overdrive", "Equip", "Status", "Aeons", "Formation", "Config", "Help"};
+    static final int CMD_ITEM = 1, CMD_STATUS = 5;  // the commands this menu shows itself; the rest open the game's menu
+
+    // colours: deep blue panels, pale text, a gold accent
+    static final int INK = Color.rgb(9, 16, 36), PANEL_TOP = Color.rgb(34, 58, 112), PANEL_BOTTOM = Color.rgb(18, 30, 66),
+            RIM = Color.rgb(120, 150, 215), TEXT = Color.rgb(238, 242, 252), DIM = Color.rgb(160, 174, 210), GOLD = Color.rgb(240, 200, 96),
+            HP_COL = Color.rgb(110, 214, 140), MP_COL = Color.rgb(110, 160, 245), OD_COL = Color.rgb(240, 150, 70), CMD_TOP = Color.rgb(78, 70, 150),
+            CMD_BOTTOM = Color.rgb(44, 36, 100);
+
+    interface Host {
+        ExecutorService presses();       // where button presses for the game run, one after another
+    }
+
+    private final Host host;
+    private final TextView help, time, gil;
+    private final FrameLayout body;
+    private final LinearLayout home, itemPage, statusPage, partyColumn, itemGrid, statusTabs, statusTable;
+    private final Card[] cards = new Card[NAMES.length];
+    private int page = 0;            // 0 home, CMD_ITEM, CMD_STATUS
+    private int statusChar = 0;
+    private int ticks = 0;
+    private String[] itemNames, itemDescs;
+    private int itemTableAt = -1, itemSearchTick = -100;
+    private final List<TextView[]> itemCells = new ArrayList<>();
+    private int itemSelected = -1;
+    private final TextView[] statValues = new TextView[STAT_NAMES.length + 4];
+
+    FfxMenu(Context context, Host host) {
+        super(context);
+        this.host = host;
+        setBackgroundColor(INK);
+
+        LinearLayout column = new LinearLayout(context);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setPadding(18, 14, 18, 14);
+        addView(column, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // the help line
+        LinearLayout helpBar = new LinearLayout(context);
+        helpBar.setOrientation(LinearLayout.VERTICAL);
+        helpBar.setBackground(panel(INK, Color.rgb(26, 30, 46), RIM, 14));
+        helpBar.setPadding(22, 8, 22, 10);
+        helpBar.addView(text("HELP", 11, GOLD, true));
+        help = text("", 19, TEXT, false);
+        help.setSingleLine(true);
+        help.setEllipsize(TextUtils.TruncateAt.END);
+        helpBar.addView(help);
+        column.addView(helpBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        body = new FrameLayout(context);
+        LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        bodyLp.setMargins(0, 10, 0, 10);
+        column.addView(body, bodyLp);
+
+        // home: the party on the left, the commands on the right
+        home = new LinearLayout(context);
+        home.setOrientation(LinearLayout.HORIZONTAL);
+        partyColumn = new LinearLayout(context);
+        partyColumn.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < NAMES.length; ++i) {
+            cards[i] = new Card(context, NAMES[i]);
+            final int who = i;
+            cards[i].setOnClickListener(v -> openStatus(who));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            lp.setMargins(0, 4, 0, 4);
+            partyColumn.addView(cards[i], lp);
+        }
+        home.addView(partyColumn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 2.15f));
+        LinearLayout commands = new LinearLayout(context);
+        commands.setOrientation(LinearLayout.VERTICAL);
+        commands.setPadding(14, 0, 0, 0);
+        for (int i = 0; i < COMMANDS.length; ++i) {
+            final int cmd = i;
+            TextView b = text(COMMANDS[i], 19, TEXT, true);
+            b.setGravity(Gravity.CENTER_VERTICAL);
+            b.setPadding(26, 0, 12, 0);
+            b.setBackground(panel(CMD_TOP, CMD_BOTTOM, cmd == CMD_ITEM || cmd == CMD_STATUS ? GOLD : RIM, 12));
+            b.setOnClickListener(v -> command(cmd));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            lp.setMargins(0, 4, 0, 4);
+            commands.addView(b, lp);
+        }
+        home.addView(commands, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        body.addView(home);
+
+        // the item page: every slot of the inventory in two columns
+        itemPage = page("Items");
+        ScrollView scroll = new ScrollView(context);
+        itemGrid = new LinearLayout(context);
+        itemGrid.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(itemGrid);
+        itemPage.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        for (int row = 0; row < INV_SLOTS / 2; ++row) {
+            LinearLayout r = new LinearLayout(context);
+            r.setOrientation(LinearLayout.HORIZONTAL);
+            for (int c = 0; c < 2; ++c) {
+                final int slot = row * 2 + c;
+                LinearLayout cell = new LinearLayout(context);
+                cell.setOrientation(LinearLayout.HORIZONTAL);
+                cell.setGravity(Gravity.CENTER_VERTICAL);
+                cell.setPadding(22, 0, 22, 0);
+                cell.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 10));
+                TextView name = text("", 18, TEXT, false);
+                name.setSingleLine(true);
+                name.setEllipsize(TextUtils.TruncateAt.END);
+                TextView count = text("", 18, GOLD, true);
+                cell.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                cell.addView(count);
+                cell.setOnClickListener(v -> selectItem(slot));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 72, 1f);
+                lp.setMargins(4, 4, 4, 4);
+                r.addView(cell, lp);
+                itemCells.add(new TextView[]{name, count});
+            }
+            itemGrid.addView(r);
+        }
+        body.addView(itemPage);
+
+        // the status page: a tab per party member, then the numbers
+        statusPage = page("Status");
+        statusTabs = new LinearLayout(context);
+        statusTabs.setOrientation(LinearLayout.HORIZONTAL);
+        statusPage.addView(statusTabs, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 76));
+        statusTable = new LinearLayout(context);
+        statusTable.setOrientation(LinearLayout.VERTICAL);
+        statusTable.setPadding(30, 16, 30, 16);
+        statusTable.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 14));
+        String[] labels = new String[STAT_NAMES.length + 4];
+        labels[0] = "HP";
+        labels[1] = "MP";
+        labels[2] = "Sphere Level";
+        labels[3] = "Overdrive";
+        System.arraycopy(STAT_NAMES, 0, labels, 4, STAT_NAMES.length);
+        for (int i = 0; i < labels.length; i += 2) {
+            LinearLayout r = new LinearLayout(context);
+            r.setOrientation(LinearLayout.HORIZONTAL);
+            for (int k = i; k < i + 2; ++k) {
+                TextView label = text(labels[k], 18, DIM, false);
+                statValues[k] = text("-", 20, TEXT, true);
+                statValues[k].setGravity(Gravity.END);
+                statValues[k].setSingleLine(true);
+                r.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f);
+                vlp.setMargins(0, 0, k == i ? 50 : 0, 0);
+                r.addView(statValues[k], vlp);
+            }
+            statusTable.addView(r, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        }
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        tlp.setMargins(0, 10, 0, 0);
+        statusPage.addView(statusTable, tlp);
+        body.addView(statusPage);
+
+        // the footer: play time and gil
+        LinearLayout footer = new LinearLayout(context);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setBackground(panel(INK, Color.rgb(26, 30, 46), RIM, 14));
+        footer.setPadding(26, 10, 26, 10);
+        footer.addView(text("Time", 14, DIM, false));
+        time = text("-", 21, TEXT, true);
+        time.setPadding(16, 0, 0, 0);
+        footer.addView(time, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        gil = text("-", 21, TEXT, true);
+        footer.addView(gil);
+        TextView gilLabel = text("Gil", 14, GOLD, true);
+        gilLabel.setPadding(14, 0, 0, 0);
+        footer.addView(gilLabel);
+        column.addView(footer, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        show(0);
+    }
+
+    // ------------------------------------------------------------------------------------------------ pieces
+
+    private TextView text(String s, float sp, int color, boolean bold) {
+        TextView t = new TextView(getContext());
+        t.setText(s);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        return t;
+    }
+
+    static GradientDrawable panel(int top, int bottom, int rim, float radius) {
+        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{top, bottom});
+        d.setCornerRadius(radius);
+        d.setStroke(2, rim);
+        return d;
+    }
+
+    /** A page with a title bar and a Back button; the caller adds its contents. */
+    private LinearLayout page(String title) {
+        LinearLayout p = new LinearLayout(getContext());
+        p.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout bar = new LinearLayout(getContext());
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        TextView back = text("◀  Back", 18, TEXT, true);
+        back.setGravity(Gravity.CENTER);
+        back.setBackground(panel(CMD_TOP, CMD_BOTTOM, RIM, 12));
+        back.setOnClickListener(v -> show(0));
+        bar.addView(back, new LinearLayout.LayoutParams(190, 64));
+        TextView t = text(title, 22, GOLD, true);
+        t.setPadding(26, 0, 0, 0);
+        bar.addView(t);
+        p.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        View gap = new View(getContext());
+        p.addView(gap, new LinearLayout.LayoutParams(1, 10));
+        return p;
+    }
+
+    /** A bar that fills to a fraction, in one colour, on a dark track. */
+    static final class Bar extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+        private final int color;
+        private float fraction;
+
+        Bar(Context c, int color) {
+            super(c);
+            this.color = color;
+        }
+
+        void set(float f) {
+            f = Math.max(0f, Math.min(1f, f));
+            if (f != fraction) {
+                fraction = f;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            final float r = getHeight() / 2f;
+            rect.set(0, 0, getWidth(), getHeight());
+            paint.setShader(null);
+            paint.setColor(Color.rgb(12, 18, 36));
+            canvas.drawRoundRect(rect, r, r, paint);
+            if (fraction > 0) {
+                rect.set(0, 0, getWidth() * fraction, getHeight());
+                paint.setShader(new LinearGradient(0, 0, 0, getHeight(), Color.WHITE, color, Shader.TileMode.CLAMP));
+                paint.setAlpha(255);
+                canvas.drawRoundRect(rect, r, r, paint);
+            }
+        }
+    }
+
+    /** One party member on the home page: name and sphere level, HP and MP with bars, the Overdrive gauge. */
+    final class Card extends LinearLayout {
+        final TextView name, level, hp, mp;
+        final Bar hpBar, mpBar, odBar;
+
+        Card(Context c, String who) {
+            super(c);
+            setOrientation(HORIZONTAL);
+            setGravity(Gravity.CENTER_VERTICAL);
+            setPadding(22, 6, 22, 6);
+            setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 14));
+            LinearLayout left = new LinearLayout(c);
+            left.setOrientation(VERTICAL);
+            name = text(who, 21, TEXT, true);
+            level = text("", 13, GOLD, true);
+            left.addView(name);
+            left.addView(level);
+            odBar = new Bar(c, OD_COL);
+            LayoutParams olp = new LayoutParams(150, 8);
+            olp.setMargins(0, 6, 0, 0);
+            left.addView(odBar, olp);
+            addView(left, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
+            LinearLayout right = new LinearLayout(c);
+            right.setOrientation(VERTICAL);
+            hp = text("", 17, TEXT, false);
+            hpBar = new Bar(c, HP_COL);
+            mp = text("", 17, TEXT, false);
+            mpBar = new Bar(c, MP_COL);
+            right.addView(hp);
+            right.addView(hpBar, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 10));
+            right.addView(mp);
+            right.addView(mpBar, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 10));
+            addView(right, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------ the game's memory
+
+    private static int u32(byte[] b, int o) {
+        return (b[o] & 0xFF) | (b[o + 1] & 0xFF) << 8 | (b[o + 2] & 0xFF) << 16 | (b[o + 3] & 0xFF) << 24;
+    }
+
+    private static int u16(byte[] b, int o) {
+        return (b[o] & 0xFF) | (b[o + 1] & 0xFF) << 8;
+    }
+
+    private static byte[] read(int addr, int count) {
+        byte[] out = new byte[count];
+        for (int done = 0; done < count; done += 4096) {
+            byte[] part = DualActivity.nativePeekBytes(addr + done, Math.min(4096, count - done));
+            System.arraycopy(part, 0, out, done, Math.min(part.length, count - done));
+        }
+        return out;
+    }
+
+    /** FFX's text (US): 0x30-0x39 digits, 0x3A space, 0x41 apostrophe, 0x46 comma, 0x47 hyphen, 0x48 full stop, 0x50-0x69 A-Z,
+     *  0x70-0x89 a-z; 0x0A starts a two-byte colour code, which is left out. */
+    static String text(byte[] b, int from, int to) {
+        StringBuilder s = new StringBuilder();
+        for (int i = from; i < to; ++i) {
+            int c = b[i] & 0xFF;
+            if (c == 0) break;
+            if (c == 0x0A) { ++i; continue; }
+            if (c >= 0x30 && c <= 0x39) s.append((char) ('0' + c - 0x30));
+            else if (c >= 0x50 && c <= 0x69) s.append((char) ('A' + c - 0x50));
+            else if (c >= 0x70 && c <= 0x89) s.append((char) ('a' + c - 0x70));
+            else if (c == 0x3A) s.append(' ');
+            else if (c == 0x41) s.append('\'');
+            else if (c == 0x46) s.append(',');
+            else if (c == 0x47) s.append('-');
+            else if (c == 0x48) s.append('.');
+        }
+        return s.toString();
+    }
+
+    private static byte[] encode(String s) {
+        byte[] b = new byte[s.length()];
+        for (int i = 0; i < s.length(); ++i) {
+            char c = s.charAt(i);
+            b[i] = (byte) (c >= 'A' && c <= 'Z' ? 0x50 + c - 'A' : c >= 'a' && c <= 'z' ? 0x70 + c - 'a' : c >= '0' && c <= '9' ? 0x30 + c - '0' : 0x3A);
+        }
+        return b;
+    }
+
+    /** The item names and descriptions, from the table the game loaded: per item its name, "-", its description, "-". */
+    private void loadItemTable() {
+        if (itemNames != null || ticks - itemSearchTick < 50) return;  // look again at most every 5 s until it is there
+        itemSearchTick = ticks;
+        byte[] potion = encode("Potion"), restores = encode("Restores 200 HP");  // the Mix table also has a "Potion ... Restores"
+        byte[] sig = new byte[potion.length + 3 + restores.length];
+        System.arraycopy(potion, 0, sig, 0, potion.length);
+        sig[potion.length] = 0;
+        sig[potion.length + 1] = 0x47;
+        sig[potion.length + 2] = 0;
+        System.arraycopy(restores, 0, sig, potion.length + 3, restores.length);
+        itemTableAt = DualActivity.nativeFind(sig, 0x100000, 0x2000000);
+        if (itemTableAt < 0) return;
+        byte[] t = read(itemTableAt, 16384);
+        String[] names = new String[INV_SLOTS], descs = new String[INV_SLOTS];
+        int i = 0;
+        for (int item = 0; item < INV_SLOTS; ++item) {
+            String[] four = new String[4];
+            for (int k = 0; k < 4; ++k) {
+                int j = i;
+                while (j < t.length && t[j] != 0) ++j;
+                if (j >= t.length) return;  // the table is longer than expected: try again later
+                four[k] = text(t, i, j);
+                i = j + 1;
+            }
+            names[item] = four[0];
+            descs[item] = four[2];
+        }
+        itemNames = names;
+        itemDescs = descs;
+    }
+
+    private String itemName(int id) {
+        int k = id - ITEM_FIRST;
+        if (itemNames != null && k >= 0 && k < itemNames.length) return itemNames[k];
+        return "";
+    }
+
+    // ------------------------------------------------------------------------------------------------ what the player does
+
+    int joinedCount() {
+        int n = 0;
+        for (Card c : cards) if (c.getVisibility() == View.VISIBLE) ++n;
+        return n;
+    }
+
+    private void show(int which) {
+        page = which;
+        home.setVisibility(which == 0 ? View.VISIBLE : View.GONE);
+        itemPage.setVisibility(which == CMD_ITEM ? View.VISIBLE : View.GONE);
+        statusPage.setVisibility(which == CMD_STATUS ? View.VISIBLE : View.GONE);
+        help.setText(which == CMD_ITEM ? "Tap an item to see what it does." : which == CMD_STATUS ? "Tap a name to see that character." : "Select a command.");
+        if (which == CMD_STATUS) rebuildTabs();
+        refresh();
+    }
+
+    private void openStatus(int who) {
+        statusChar = who;
+        show(CMD_STATUS);
+    }
+
+    private void command(int cmd) {
+        if (cmd == CMD_ITEM || cmd == CMD_STATUS) {
+            if (cmd == CMD_STATUS) statusChar = firstJoined();
+            show(cmd);
+            return;
+        }
+        help.setText("Opening " + COMMANDS[cmd] + " in the game's menu...");
+        openGameMenu(cmd);
+    }
+
+    /** The game's own menu at one of its commands: open it (Triangle), move its cursor there, confirm. It shows on this screen. */
+    private void openGameMenu(final int cmd) {
+        host.presses().execute(() -> {
+            try {
+                if (!DualActivity.nativeMenuOpen()) {
+                    DualActivity.press(DualActivity.TRIANGLE);
+                    for (int i = 0; i < 30 && !DualActivity.nativeMenuOpen(); ++i) Thread.sleep(100);
+                    if (!DualActivity.nativeMenuOpen()) {
+                        post(() -> help.setText("The menu can't be opened right now."));
+                        return;
+                    }
+                    Thread.sleep(450);  // the menu's opening animation
+                }
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    final int at = DualActivity.peek1(MENU_CURSOR, 1);
+                    if (at == cmd) break;
+                    for (int k = 0; k < Math.abs(cmd - at) && k < 10; ++k) DualActivity.press(cmd > at ? DualActivity.DOWN : DualActivity.UP);
+                    Thread.sleep(60);
+                }
+                DualActivity.press(DualActivity.CROSS);
+                post(() -> show(0));
+            } catch (InterruptedException ignored) {
+            }
+        });
+    }
+
+    private int firstJoined() {
+        for (int i = 0; i < cards.length; ++i) if (cards[i].getVisibility() == View.VISIBLE) return i;
+        return 0;
+    }
+
+    private void rebuildTabs() {
+        statusTabs.removeAllViews();
+        for (int i = 0; i < NAMES.length; ++i) {
+            if (cards[i].getVisibility() != View.VISIBLE) continue;
+            final int who = i;
+            TextView tab = text(NAMES[i], 18, i == statusChar ? INK : TEXT, true);
+            tab.setGravity(Gravity.CENTER);
+            tab.setBackground(i == statusChar ? panel(GOLD, Color.rgb(200, 150, 60), GOLD, 12) : panel(CMD_TOP, CMD_BOTTOM, RIM, 12));
+            tab.setOnClickListener(v -> {
+                statusChar = who;
+                rebuildTabs();
+                refresh();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            lp.setMargins(4, 0, 4, 0);
+            statusTabs.addView(tab, lp);
+        }
+    }
+
+    private void selectItem(int slot) {
+        itemSelected = slot;
+        refreshItems();
+    }
+
+    // ------------------------------------------------------------------------------------------------ every 100 ms
+
+    void refresh() {
+        ++ticks;
+        // the party: all seven blocks in one read
+        byte[] chars = read(CHAR_BASE, CHAR_SIZE * NAMES.length);
+        for (int i = 0; i < NAMES.length; ++i) {
+            int o = i * CHAR_SIZE;
+            boolean joined = (chars[o + JOINED] & 0xFF) == 0x11;
+            cards[i].setVisibility(joined ? View.VISIBLE : View.GONE);
+            if (!joined) continue;
+            int hp = u32(chars, o + HP), hpMax = u32(chars, o + HP_MAX), mp = u32(chars, o + MP), mpMax = u32(chars, o + MP_MAX);
+            int od = chars[o + OD] & 0xFF, odMax = chars[o + OD_MAX] & 0xFF;
+            Card c = cards[i];
+            c.level.setText("S.LV " + (chars[o + SLV] & 0xFF));
+            c.hp.setText("HP  " + hp + " / " + hpMax);
+            c.mp.setText("MP  " + mp + " / " + mpMax);
+            c.hpBar.set(hpMax > 0 ? hp / (float) hpMax : 0);
+            c.mpBar.set(mpMax > 0 ? mp / (float) mpMax : 0);
+            c.odBar.set(odMax > 0 ? Math.min(od, odMax) / (float) odMax : 0);
+        }
+        int seconds = DualActivity.peek1(PLAY_SECONDS, 4);
+        time.setText(String.format("%d:%02d", seconds / 3600, seconds / 60 % 60));
+        gil.setText(String.valueOf(DualActivity.peek1(GIL, 4) & 0xFFFFFFFFL));
+
+        if (page == CMD_STATUS) {
+            int o = statusChar * CHAR_SIZE;
+            int hp = u32(chars, o + HP), hpMax = u32(chars, o + HP_MAX), mp = u32(chars, o + MP), mpMax = u32(chars, o + MP_MAX);
+            statValues[0].setText(hp + " / " + hpMax);
+            statValues[1].setText(mp + " / " + mpMax);
+            statValues[2].setText(String.valueOf(chars[o + SLV] & 0xFF));
+            int od = chars[o + OD] & 0xFF, odMax = chars[o + OD_MAX] & 0xFF;
+            statValues[3].setText(Math.min(od, odMax) + " / " + odMax);
+            for (int k = 0; k < STAT_NAMES.length; ++k) statValues[4 + k].setText(String.valueOf(chars[o + STATS + k] & 0xFF));
+        }
+        if (page == CMD_ITEM && ticks % 5 == 0) refreshItems();
+    }
+
+    private void refreshItems() {
+        loadItemTable();
+        byte[] ids = read(INV_IDS, INV_SLOTS * 2), counts = read(INV_COUNTS, INV_SLOTS);
+        for (int slot = 0; slot < INV_SLOTS; ++slot) {
+            int id = u16(ids, slot * 2), n = counts[slot] & 0xFF;
+            boolean empty = id == 0xFF || id == 0xFFFF || n == 0;
+            TextView[] cell = itemCells.get(slot);
+            cell[0].setText(empty ? "" : itemName(id));
+            cell[1].setText(empty ? "" : String.valueOf(n));
+            View box = (View) cell[0].getParent();
+            box.setBackground(slot == itemSelected && !empty ? panel(Color.rgb(90, 110, 180), Color.rgb(50, 66, 130), GOLD, 10) : panel(PANEL_TOP, PANEL_BOTTOM, RIM, 10));
+            if (slot == itemSelected) {
+                int k = id - ITEM_FIRST;
+                help.setText(empty ? "" : itemDescs != null && k >= 0 && k < itemDescs.length ? itemDescs[k] : itemName(id));
+            }
+        }
+    }
+}

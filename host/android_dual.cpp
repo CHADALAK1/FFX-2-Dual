@@ -110,6 +110,18 @@ JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeMenuRule(JNIEnv
 
 JNIEXPORT jboolean JNICALL Java_com_ps2native_ffx_DualActivity_nativeMenuOpen(JNIEnv *, jclass) { return menu_open() ? JNI_TRUE : JNI_FALSE; }
 
+// The first address in from..to where pattern starts, or -1 (finding a table the game loaded, such as FFX's item names).
+JNIEXPORT jint JNICALL Java_com_ps2native_ffx_DualActivity_nativeFind(JNIEnv *env, jclass, jbyteArray pattern, jint from, jint to) {
+    const jsize n = env->GetArrayLength(pattern);
+    const std::uint32_t lo = static_cast<std::uint32_t>(from) & 0x1FFFFFFFu, hi = std::min<std::uint32_t>(static_cast<std::uint32_t>(to) & 0x1FFFFFFFu, ps2::kRamSize);
+    if (n <= 0 || lo >= hi || hi - lo < static_cast<std::uint32_t>(n)) return -1;
+    jbyte *p = env->GetByteArrayElements(pattern, nullptr);
+    const std::uint8_t *begin = ps2::g_ram + lo, *end = ps2::g_ram + hi;
+    const std::uint8_t *at = std::search(begin, end, reinterpret_cast<const std::uint8_t *>(p), reinterpret_cast<const std::uint8_t *>(p) + n);
+    env->ReleaseByteArrayElements(pattern, p, JNI_ABORT);
+    return at == end ? -1 : static_cast<jint>(lo + (at - begin));
+}
+
 // Writes the game's 32 MiB of main memory to path (remote control, for finding where a game keeps its values).
 JNIEXPORT jboolean JNICALL Java_com_ps2native_ffx_DualActivity_nativeDumpRam(JNIEnv *env, jclass, jstring path) {
     const char *p = env->GetStringUTFChars(path, nullptr);

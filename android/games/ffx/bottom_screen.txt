@@ -1,16 +1,7 @@
-# FINAL FANTASY X (USA, SLUS-20312): the lower screen of the AYN Thor (DualActivity, readConfig has the format)
+# FINAL FANTASY X (USA, SLUS-20312): the lower screen of the AYN Thor (DualActivity.readConfig has the format; the live menu itself is FfxMenu.java)
 # Found from RAM dumps on 2026-11-30: character blocks of 0x94 bytes from 0x31B8B4 (+0x14 HP, +0x18 MP, +0x1C max HP,
 # +0x20 max MP, +0x24 0x11 when the character has joined), gil at 0x31A028, the main menu open flag at 0x320770.
-title FINAL FANTASY X
 menu 0x320770 1 0xFF 0x01
-value Gil 0x31A028 4
-member Tidus 0x31b8c8 0x31b8d0 0x31b8cc 0x31b8d4 size=4 if=0x31b8d8:1:0xFF:0x11
-member Yuna 0x31b95c 0x31b964 0x31b960 0x31b968 size=4 if=0x31b96c:1:0xFF:0x11
-member Auron 0x31b9f0 0x31b9f8 0x31b9f4 0x31b9fc size=4 if=0x31ba00:1:0xFF:0x11
-member Kimahri 0x31ba84 0x31ba8c 0x31ba88 0x31ba90 size=4 if=0x31ba94:1:0xFF:0x11
-member Wakka 0x31bb18 0x31bb20 0x31bb1c 0x31bb24 size=4 if=0x31bb28:1:0xFF:0x11
-member Lulu 0x31bbac 0x31bbb4 0x31bbb0 0x31bbb8 size=4 if=0x31bbbc:1:0xFF:0x11
-member Rikku 0x31bc40 0x31bc48 0x31bc44 0x31bc4c size=4 if=0x31bc50:1:0xFF:0x11
 # Tap to pick on the menu (found 2026-12-01): screen state at 0x323B7C (5 = the command list, 7 = picking a character),
 # command cursor at 0x67F9A8, character cursor at 0x67F874. Rows in parts of the 4:3 picture.
 tap_state 0x323B7C 1
