@@ -390,6 +390,20 @@ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
             if (translated || !ee::live::translate_missing(pc)) break;
         }
         record_miss(pc);
+        // No translation and no compiler to make one (Android has none on the device): run the code in the interpreter, which goes
+        // back to translated code as soon as there is some, instead of stopping the game. PS2_MISS_HALT stops as before;
+        // PS2_MISS_INTERP turns this on elsewhere. The misses still go to --misses, so a later build can translate them.
+#ifdef __ANDROID__
+        static const bool miss_interp = !std::getenv("PS2_MISS_HALT");
+#else
+        static const bool miss_interp = std::getenv("PS2_MISS_INTERP") != nullptr;
+#endif
+        if (miss_interp) {
+            static std::atomic<int> told{0};
+            if (told.fetch_add(1, std::memory_order_relaxed) < 64)
+                std::fprintf(stderr, "[ee] no translated code at 0x%08X (ra 0x%08X): interpreting it\n", pc, c.r[31].w[0]);
+            [[clang::musttail]] return interpret_from(c, pc, depth);
+        }
         char reason[64];
         std::snprintf(reason, sizeof reason, "missing code at 0x%08X (ra 0x%08X)", pc, c.r[31].w[0]);
         std::fprintf(stderr, "[ee] no translated code at 0x%08X (ra 0x%08X)\n", pc, c.r[31].w[0]);

@@ -1,0 +1,116 @@
+// The second screen of a dual-screen Android handheld (the AYN Thor's lower screen), native side of
+// android/java/com/ps2native/ffx/DualActivity.java:
+//  - its surface: the game's own menu is shown there while the menu rule below says the menu is open (runtime: set_second_window)
+//  - buttons held on its touch panel go to controller port 1 (host/window.cpp, poll_port)
+//  - reads of the game's memory for the live menu (party, gil, ...); which addresses mean what lives in the Java side and its
+//    config file, so a game is described without rebuilding this
+//  - the menu rule: the game's menu is open while (u8/u16/u32 at addr) & mask == value
+
+#ifdef __ANDROID__
+
+#include "ps2/memory.hpp"
+#include "ps2/system.hpp"
+
+#include <android/log.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <jni.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+
+namespace {
+
+std::atomic<std::uint16_t> g_touch{0};
+
+std::mutex g_window_mutex;
+ANativeWindow *g_window = nullptr;  // our reference to the window last handed to the runtime
+
+struct MenuRule {
+    std::uint32_t addr = 0, size = 0, mask = 0, value = 0;
+};
+std::atomic<bool> g_rule_on{false};
+MenuRule g_rule;  // written only while g_rule_on is false
+std::atomic<bool> g_route_enabled{true};
+
+std::uint32_t peek(std::uint32_t addr, std::uint32_t size) {
+    addr &= 0x1FFFFFFFu;  // kseg0/kseg1 and the uncached mirror all reach the same RAM
+    if (addr >= ps2::kRamSize || addr + size > ps2::kRamSize) return 0;
+    std::uint32_t v = 0;
+    std::memcpy(&v, ps2::g_ram + addr, size);  // little endian, as the console
+    return v;
+}
+
+bool menu_open() {
+    if (!g_rule_on.load(std::memory_order_acquire)) return false;
+    return (peek(g_rule.addr, g_rule.size) & g_rule.mask) == g_rule.value;
+}
+
+bool route_to_second() { return g_route_enabled.load(std::memory_order_relaxed) && menu_open(); }
+
+}  // namespace
+
+extern "C" std::uint16_t ps2_touch_buttons() { return g_touch.load(std::memory_order_relaxed); }
+
+extern "C" {
+
+// surface: the lower screen's Surface, or null when it went away.
+JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeSecondSurface(JNIEnv *env, jclass, jobject surface, jint width, jint height) {
+    ANativeWindow *window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+    std::lock_guard<std::mutex> lock(g_window_mutex);
+    ps2::set_second_route(route_to_second);
+    // The runtime takes its own reference when it takes the window over; after this call it can no longer take the old one, so ours goes.
+    ps2::set_second_window(window, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height));
+    if (g_window) ANativeWindow_release(g_window);
+    g_window = window;
+    __android_log_print(ANDROID_LOG_INFO, "ps2run", "second screen surface %s (%dx%d)", window ? "set" : "gone", width, height);
+}
+
+// mask: PS2 pad bits (bit 0 select, 3 start, 4 up, 5 right, 6 down, 7 left, 10 L1, 11 R1, 12 triangle, 13 circle, 14 cross, 15 square).
+JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeTouchButtons(JNIEnv *, jclass, jint mask) {
+    g_touch.store(static_cast<std::uint16_t>(mask), std::memory_order_relaxed);
+}
+
+// Reads size (1, 2 or 4) bytes at each address; 0 for an address outside RAM.
+JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativePeek(JNIEnv *env, jclass, jintArray addrs, jintArray sizes, jintArray out) {
+    const jsize n = env->GetArrayLength(addrs);
+    if (env->GetArrayLength(sizes) < n || env->GetArrayLength(out) < n) return;
+    jint *a = env->GetIntArrayElements(addrs, nullptr);
+    jint *s = env->GetIntArrayElements(sizes, nullptr);
+    jint *o = env->GetIntArrayElements(out, nullptr);
+    for (jsize i = 0; i < n; ++i) {
+        const std::uint32_t size = static_cast<std::uint32_t>(s[i]);
+        o[i] = static_cast<jint>(size == 1 || size == 2 || size == 4 ? peek(static_cast<std::uint32_t>(a[i]), size) : 0);
+    }
+    env->ReleaseIntArrayElements(addrs, a, JNI_ABORT);
+    env->ReleaseIntArrayElements(sizes, s, JNI_ABORT);
+    env->ReleaseIntArrayElements(out, o, 0);
+}
+
+// Reads count bytes from addr (names, text).
+JNIEXPORT jbyteArray JNICALL Java_com_ps2native_ffx_DualActivity_nativePeekBytes(JNIEnv *env, jclass, jint addr, jint count) {
+    const std::uint32_t a = static_cast<std::uint32_t>(addr) & 0x1FFFFFFFu;
+    const std::uint32_t n = count > 0 && count <= 4096 && a < ps2::kRamSize ? std::min<std::uint32_t>(static_cast<std::uint32_t>(count), ps2::kRamSize - a) : 0;
+    jbyteArray out = env->NewByteArray(static_cast<jsize>(n));
+    if (n) env->SetByteArrayRegion(out, 0, static_cast<jsize>(n), reinterpret_cast<const jbyte *>(ps2::g_ram + a));
+    return out;
+}
+
+// The game's menu is open while (value at addr, size bytes) & mask == value. size 0 turns the rule off.
+JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeMenuRule(JNIEnv *, jclass, jint addr, jint size, jint mask, jint value) {
+    g_rule_on.store(false, std::memory_order_release);
+    if (size != 1 && size != 2 && size != 4) return;
+    g_rule = {static_cast<std::uint32_t>(addr), static_cast<std::uint32_t>(size), static_cast<std::uint32_t>(mask), static_cast<std::uint32_t>(value)};
+    g_rule_on.store(true, std::memory_order_release);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_ps2native_ffx_DualActivity_nativeMenuOpen(JNIEnv *, jclass) { return menu_open() ? JNI_TRUE : JNI_FALSE; }
+
+// Off: the game's menu stays on the main screen even when the rule says it is open.
+JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeRouteMenu(JNIEnv *, jclass, jboolean on) { g_route_enabled.store(on == JNI_TRUE); }
+
+}  // extern "C"
+
+#endif

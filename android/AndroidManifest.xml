@@ -25,7 +25,7 @@
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
         <meta-data android:name="SDL_ENV.SDL_ACCELEROMETER_AS_JOYSTICK" android:value="0" />
         <activity
-            android:name="org.libsdl.app.SDLActivity"
+            android:name="com.ps2native.ffx.DualActivity"
             android:label="PS2 Native: FFX"
             android:alwaysRetainTaskState="true"
             android:launchMode="singleInstance"

@@ -1750,6 +1750,22 @@ bool attach_window(int kind, void *display, std::uint64_t window, void *surface,
 #endif
 }
 
+void set_second_window(void *window, std::uint32_t width, std::uint32_t height) {
+#ifdef PS2_GPU
+    gpu::set_second_window(window, width, height);
+#else
+    (void)window, (void)width, (void)height;
+#endif
+}
+
+void set_second_route(bool (*route)()) {
+#ifdef PS2_GPU
+    gpu::set_second_route(route);
+#else
+    (void)route;
+#endif
+}
+
 void resize_window(std::uint32_t width, std::uint32_t height) {
 #ifdef PS2_GPU
     gpu::resize_surface(width, height);

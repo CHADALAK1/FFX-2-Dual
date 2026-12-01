@@ -53,6 +53,10 @@ bool display_async(const DisplaySource &src, std::vector<std::uint32_t> &rgba, s
 bool attach_surface(const SurfaceTarget &target);
 void resize_surface(std::uint32_t width, std::uint32_t height);
 bool has_surface();
+// The second screen (any thread): its window (Android: an ANativeWindow) and size, nullptr to let it go; and what decides, per picture,
+// that the picture goes there instead of to the main surface.
+void set_second_window(void *window, std::uint32_t width, std::uint32_t height);
+void set_second_route(bool (*route)());
 bool present(const DisplaySource &src);
 std::uint32_t scale();
 void set_scale(std::uint32_t s);

@@ -720,7 +720,7 @@ if(PS2_GENERATED)
         set(SDL_STATIC OFF CACHE BOOL "" FORCE)
         set(SDL_TEST OFF CACHE BOOL "" FORCE)
         add_subdirectory("${PS2_SDL2_SOURCE}" sdl2 EXCLUDE_FROM_ALL)
-        add_library(main SHARED host/main.cpp host/crash.cpp host/switch_file.cpp host/android_main.cpp
+        add_library(main SHARED host/main.cpp host/crash.cpp host/switch_file.cpp host/android_main.cpp host/android_dual.cpp
             host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
         set_source_files_properties(host/main.cpp PROPERTIES COMPILE_DEFINITIONS main=ps2_host_main)
         target_compile_definitions(main PRIVATE PS2_WINDOW)

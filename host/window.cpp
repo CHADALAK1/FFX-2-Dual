@@ -90,6 +90,11 @@ SDL_AudioDeviceID g_audio = 0;
 ps2sound::SoundPipe *g_pipe = nullptr;  // the game's sound: pushed by the emulation thread, played (and stretched) by the device thread, host/stretch.hpp
 // the keyboard drives the first controller port along with the first game controller, a second one is player 2
 SDL_GameController *g_pads[2] = {};
+#ifdef __ANDROID__
+}  // namespace
+extern "C" std::uint16_t ps2_touch_buttons();  // host/android_dual.cpp
+namespace {
+#endif
 // PS2_PAD_LOG=1 prints every change of what the two controller ports send to the game, and every rumble request
 bool g_pad_log = false;
 std::uint32_t g_tex_w = 0, g_tex_h = 0;
@@ -778,6 +783,9 @@ void poll_port(int port) {
     std::uint8_t l2 = 0xFF, r2 = 0xFF;
     std::uint8_t lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
     if (port == 0) read_keyboard(pressed, lx, ly, rx, ry);
+#ifdef __ANDROID__
+    if (port == 0) pressed |= ps2_touch_buttons();  // buttons held on the second screen (host/android_dual.cpp)
+#endif
     if (pad) {
         for (const PadBinding &b : kPadButtons)
             if (b.button != SDL_CONTROLLER_BUTTON_BACK && SDL_GameControllerGetButton(pad, b.button)) pressed |= b.mask;

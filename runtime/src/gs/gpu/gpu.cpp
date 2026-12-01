@@ -36,6 +36,9 @@
 #include <unordered_set>
 #ifdef __linux__
 #include <pthread.h>
+#ifdef __ANDROID__
+#include <android/native_window.h>
+#endif
 #endif
 
 #include "trusted.hpp"
@@ -84,6 +87,7 @@ WGPUTextureFormat g_surface_format = WGPUTextureFormat_Undefined;
 WGPUPresentMode g_present_mode = WGPUPresentMode_Fifo;
 std::uint32_t g_frame_latency = 0;  // pictures the swap chain may keep in flight; 0 = the library's default (2)
 std::uint32_t g_surface_width = 0, g_surface_height = 0;
+
 WGPURenderPipeline g_blit = nullptr;
 // PS2_BLIT_CHECK=<file>: a second present pass from that WGSL file (the blit to compare with, e.g. blit.wgsl before a change), drawn
 // with g_blit into two textures of the window's size after every timed present of a PS2_GPU_PROFILE window run; the bytes are compared
@@ -444,6 +448,7 @@ std::vector<std::uint32_t> g_shape_params;  // the parameter records of this sub
 namespace post {
 struct Job {
     WGPUCommandEncoder enc = nullptr;
+    WGPUSurface surface = nullptr;  // the surface the texture belongs to (the main one, or the second screen's)
     WGPUTexture texture = nullptr;  // present this surface texture after the submit (with its view)
     WGPUTextureView view = nullptr;
     WGPUBuffer data = nullptr, params = nullptr;
@@ -3278,7 +3283,7 @@ void run(Job &j) {
     }
     wgpuDevicePoll(g_device, false, nullptr);
     if (j.view) {
-        wgpuSurfacePresent(g_surface);
+        wgpuSurfacePresent(j.surface ? j.surface : g_surface);
         wgpuTextureViewRelease(j.view);
         wgpuTextureRelease(j.texture);
     }
@@ -3741,7 +3746,7 @@ void submit(WGPUTextureView present_view = nullptr) {
         j.measure = measure;
         j.data = g_data;
         j.params = g_params;
-        if (present_view) j.view = present_view, j.texture = post::g_present_texture;
+        if (present_view) j.view = present_view, j.texture = post::g_present_texture, j.surface = g_surface;
         j.writes = post_writes;
         j.blit = post_blit;
         if (post_blit) std::memcpy(j.blit_words, post::g_blit, sizeof post::g_blit), post::g_blit_pending = false;
@@ -6221,8 +6226,142 @@ void picture_key(const DisplaySource &src, std::uint32_t (&key)[29]) {
     std::memcpy(key, words, sizeof words);
 }
 
+// The second screen (Android: a presentation display, such as a dual-screen handheld's lower screen). Its window comes from another thread
+// (set_second_window) and is taken over by the presenting thread at the start of present(). While route() says so, present() sends the
+// picture there instead of to the main surface, which keeps showing its last picture.
+namespace second {
+std::mutex g_mutex;
+void *g_window = nullptr;                  // the requested window (guarded by g_mutex)
+std::uint32_t g_width = 0, g_height = 0;   // its size (guarded by g_mutex)
+std::atomic<unsigned> g_requests{0};       // bumped by every set_second_window()
+unsigned g_served = 0;                     // the last request present() took over
+WGPUSurface g_surface = nullptr;           // the presenting thread's own
+void *g_held_window = nullptr;             // the window behind g_surface (a reference of ours, released with it)
+std::uint32_t g_surface_width = 0, g_surface_height = 0;
+std::atomic<bool (*)()> g_route{nullptr};
+bool g_routed = false;                     // where the last picture went
+
+void release_surface() {
+    if (g_surface) {
+        wgpuSurfaceUnconfigure(g_surface);
+        wgpuSurfaceRelease(g_surface);
+        g_surface = nullptr;
+    }
+#ifdef __ANDROID__
+    if (g_held_window) ANativeWindow_release(static_cast<ANativeWindow *>(g_held_window));
+#endif
+    g_held_window = nullptr;
+    g_routed = false;
+}
+
+// The presenting thread takes over the window the last set_second_window() asked for (or lets the old one go).
+void service() {
+    const unsigned request = g_requests.load(std::memory_order_acquire);
+    if (request == g_served) return;
+    g_served = request;
+    post::drain();  // no present to the old surface may still be in flight
+    release_surface();
+    void *window = nullptr;
+    std::uint32_t width = 0, height = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        window = g_window;
+        width = g_width;
+        height = g_height;
+#ifdef __ANDROID__
+        if (window) ANativeWindow_acquire(static_cast<ANativeWindow *>(window));  // ours until release_surface()
+#endif
+    }
+    if (!window) {
+        std::fprintf(stderr, "[second] second screen detached\n");
+        return;
+    }
+    g_held_window = window;
+#ifdef __ANDROID__
+    WGPUSurfaceSourceAndroidNativeWindow source = WGPU_SURFACE_SOURCE_ANDROID_NATIVE_WINDOW_INIT;
+    source.window = window;
+    WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+    sd.nextInChain = &source.chain;
+    g_surface = wgpuInstanceCreateSurface(g_instance, &sd);
+#endif
+    if (!g_surface) {
+        std::fprintf(stderr, "[second] the second screen's surface could not be made\n");
+        release_surface();
+        return;
+    }
+    // The present pass is built for the main surface's format: the second screen has to offer it too.
+    WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
+    bool format_ok = false;
+    if (wgpuSurfaceGetCapabilities(g_surface, g_adapter, &caps) == WGPUStatus_Success)
+        for (std::size_t i = 0; i < caps.formatCount; ++i) format_ok |= caps.formats[i] == g_surface_format;
+    wgpuSurfaceCapabilitiesFreeMembers(caps);
+    if (!format_ok) {
+        std::fprintf(stderr, "[second] the second screen does not offer the main screen's picture format: not used\n");
+        release_surface();
+        return;
+    }
+    g_surface_width = std::max(width, 1u);
+    g_surface_height = std::max(height, 1u);
+    WGPUSurfaceConfiguration config = WGPU_SURFACE_CONFIGURATION_INIT;
+    config.device = g_device;
+    config.format = g_surface_format;
+    config.usage = WGPUTextureUsage_RenderAttachment;
+    config.width = g_surface_width;
+    config.height = g_surface_height;
+    config.presentMode = WGPUPresentMode_Fifo;  // every surface offers it
+    config.alphaMode = WGPUCompositeAlphaMode_Auto;
+    wgpuSurfaceConfigure(g_surface, &config);
+    std::fprintf(stderr, "[second] second screen attached, %ux%u\n", g_surface_width, g_surface_height);
+}
+
+// For the rest of one present(): the main surface's globals point at the second screen (present(), encode_present and post::run read them).
+struct Swap {
+    bool on = false;
+    WGPUSurface surface = nullptr;
+    std::uint32_t width = 0, height = 0;
+    WGPUPresentMode mode = WGPUPresentMode_Fifo;
+    explicit Swap(bool want) : on(want && g_surface) {
+        if (!on) return;
+        surface = ::ps2::gs::gpu::g_surface, width = g_surface_width_main(), height = g_surface_height_main(), mode = g_present_mode;
+        set_main(g_surface, g_surface_width, g_surface_height, WGPUPresentMode_Fifo);
+    }
+    ~Swap() {
+        if (on) set_main(surface, width, height, mode);
+    }
+    static std::uint32_t g_surface_width_main() { return ::ps2::gs::gpu::g_surface_width; }
+    static std::uint32_t g_surface_height_main() { return ::ps2::gs::gpu::g_surface_height; }
+    static void set_main(WGPUSurface s, std::uint32_t w, std::uint32_t h, WGPUPresentMode m) {
+        ::ps2::gs::gpu::g_surface = s;
+        ::ps2::gs::gpu::g_surface_width = w;
+        ::ps2::gs::gpu::g_surface_height = h;
+        g_present_mode = m;
+    }
+};
+
+}  // namespace second
+
+void set_second_window(void *window, std::uint32_t width, std::uint32_t height) {
+    {
+        std::lock_guard<std::mutex> lock(second::g_mutex);
+        second::g_window = window;
+        second::g_width = width;
+        second::g_height = height;
+    }
+    second::g_requests.fetch_add(1, std::memory_order_release);
+}
+
+void set_second_route(bool (*route)()) { second::g_route.store(route, std::memory_order_release); }
+
 bool present(const DisplaySource &src) {
     if (!g_surface) return false;
+    second::service();
+    const auto route = second::g_route.load(std::memory_order_acquire);
+    const bool to_second = second::g_surface && route && route();
+    if (to_second != second::g_routed) {
+        second::g_routed = to_second;
+        g_same.valid = false;  // the screen that now gets the pictures shows this one even if it looks like the last
+    }
+    const second::Swap swap(to_second);
     g_last_src = src;
     apply_pending_scale();
     static PresentLog log;

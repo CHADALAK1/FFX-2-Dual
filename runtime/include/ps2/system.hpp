@@ -145,6 +145,10 @@ struct WindowTarget {
 // Lets the WebGPU renderer present straight to a window or canvas instead of handing frames back.
 bool attach_window(const WindowTarget &target);
 void resize_window(std::uint32_t width, std::uint32_t height);
+// A second screen (a dual-screen handheld's lower screen): its native window, nullptr to let it go, from any thread. While route() returns
+// true the pictures go there and the main window keeps its last one.
+void set_second_window(void *window, std::uint32_t width, std::uint32_t height);
+void set_second_route(bool (*route)());
 bool present_frame();
 void init_graphics();
 void start_render_thread();
