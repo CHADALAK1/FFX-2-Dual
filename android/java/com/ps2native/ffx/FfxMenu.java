@@ -50,8 +50,9 @@ final class FfxMenu extends FrameLayout {
     // gear: 22-byte entries from GEAR_BASE (+0 name id, +2 exists, +4 owner, +5 0 weapon / 1 armor, +11 slots, +14 four ability ids,
     // 0x00FF for an empty slot); a character's weapon and armor are entry numbers at +0x25 and +0x26 of the character block (0xFF: none)
     static final int GEAR_BASE = 0x31A77C, GEAR_SIZE = 22, WEAPON = 0x25, ARMOR = 0x26;
-    // learned abilities: a bitfield at +0x36 of the character block, bit n = entry n of the game's command table (Delay Attack first)
-    static final int LEARNED = 0x36, LEARNED_BITS = 78;
+    // learned abilities: a bitfield at +0x36 of the character block; ability n (entry n of the game's command table, Delay Attack
+    // first) is bit n + 6, the first six bits being the commands before it (checked in the game's own Ability screen)
+    static final int LEARNED = 0x36, LEARNED_FIRST_BIT = 6, LEARNED_BITS = 78;
     static final String[] ABILITY_GROUPS = {"Skill", "Special", "White Magic", "Black Magic"};
     static final int[] ABILITY_GROUP_START = {0, 16, 37, 59, 78};
 
@@ -569,11 +570,15 @@ final class FfxMenu extends FrameLayout {
         addGear("Armor", armor);
     }
 
+    private static boolean learnedBit(byte[] chars, int o, int b) {
+        return (chars[o + LEARNED + b / 8] >> (b % 8) & 1) != 0;
+    }
+
     private void refreshAbilities(byte[] chars) {
         loadGearTables();
         int o = statusChar * CHAR_SIZE;
         StringBuilder bits = new StringBuilder();
-        for (int i = 0; i < 10; ++i) bits.append(chars[o + LEARNED + i] & 0xFF).append(',');
+        for (int i = 0; i < 11; ++i) bits.append(chars[o + LEARNED + i] & 0xFF).append(',');
         String key = statusChar + ":" + bits + (commandNames != null);
         if (key.equals(lastAbility)) return;
         lastAbility = key;
@@ -585,7 +590,7 @@ final class FfxMenu extends FrameLayout {
         for (int g = 0; g < ABILITY_GROUPS.length; ++g) {
             List<String> learned = new ArrayList<>();
             for (int n = ABILITY_GROUP_START[g]; n < ABILITY_GROUP_START[g + 1]; ++n)
-                if ((chars[o + LEARNED + n / 8] >> (n % 8) & 1) != 0 && commandNames[n] != null) learned.add(commandNames[n]);
+                if (learnedBit(chars, o, n + LEARNED_FIRST_BIT) && commandNames[n] != null) learned.add(commandNames[n]);
             TextView head = text(ABILITY_GROUPS[g] + "  (" + learned.size() + ")", 16, GOLD, true);
             head.setPadding(8, g == 0 ? 0 : 14, 0, 6);
             abilityBody.addView(head);
