@@ -135,6 +135,8 @@ final class FfxMenu extends FrameLayout {
     private int nodeSearchTick = -100;
     private int menuTicks;
     private TextView sphereActivate, sphereMove;
+    private int itemModeFor = -1;          // the item whose mode the game was asked for (selectItem)
+    private boolean itemForParty;          // and whether it goes to the whole party (the game's mode 0)
     private int activateSphere;  // the sphere the Activate button uses
     private int fieldTicks;           // how many refreshes in a row the field mark was seen
     private final BattleRow[] battleCards = new BattleRow[BATTLE_SLOTS];
@@ -1222,6 +1224,21 @@ final class FfxMenu extends FrameLayout {
         helpShowsItem = true;
         refreshItems();
         rebuildUseBar();
+        // whether it goes to one character or the whole party: the game's own answer (ITEM_SELECT's mode), asked between frames
+        final int id = u16(read(INV_IDS + slot * 2, 2), 0);
+        if (id == itemModeFor || inBattle) return;
+        host.presses().execute(() -> {
+            try {
+                if (SphereActions.guestCall(MENU_PARTY_SETUP, 0, 0) < 0 || SphereActions.guestCall(ITEM_SELECT, id, 0) < 0) return;
+                final boolean party = DualActivity.peek1(ITEM_MODE, 1) == 0 && DualActivity.peek1(ITEM_TARGET_TYPE, 1) <= 2;
+                post(() -> {
+                    itemModeFor = id;
+                    itemForParty = party;
+                    rebuildUseBar();
+                });
+            } catch (InterruptedException ignored) {
+            }
+        });
     }
 
     /** "Use on" and a button per party member, under the list, while an item is picked. */
@@ -1239,6 +1256,18 @@ final class FfxMenu extends FrameLayout {
         TextView label = text("Use on", 17, DIM, false);
         label.setPadding(6, 0, 18, 0);
         useBar.addView(label);
+        if (id == itemModeFor && itemForParty) {  // one button: it goes to everyone
+            final int slot = itemSelected;
+            TextView b = text("The whole party", 18, TEXT, true);
+            b.setGravity(Gravity.CENTER);
+            b.setBackground(panel(CMD_TOP, CMD_BOTTOM, GOLD, 12));
+            b.setOnClickListener(v -> useItem(slot, WHOLE_PARTY));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            lp.setMargins(4, 0, 4, 0);
+            useBar.addView(b, lp);
+            useBar.setVisibility(View.VISIBLE);
+            return;
+        }
         for (int i = 0; i < NAMES.length; ++i) {
             if (cards[i].getVisibility() != View.VISIBLE) continue;
             final int who = i, slot = itemSelected;
@@ -1283,7 +1312,7 @@ final class FfxMenu extends FrameLayout {
         busy = true;
         helpShowsItem = false;
         final int id = u16(read(INV_IDS + slot * 2, 2), 0);
-        final String item = itemName(id), name = NAMES[who];
+        final String item = itemName(id), name = who == WHOLE_PARTY ? "the whole party" : NAMES[who];
         final int before = read(INV_COUNTS + slot, 1)[0] & 0xFF;
         help.setText("Using " + item + " on " + name + "...");
         host.presses().execute(() -> {
@@ -1294,6 +1323,7 @@ final class FfxMenu extends FrameLayout {
                 if (direct == USED) result = "Used " + item + " on " + name + ".";
                 else if (direct == NOT_ON_THEM) result = item + " can not be used on " + name + " now.";
                 else if (direct == FAILED) result = item + " was not used.";
+                else if (who == WHOLE_PARTY) result = item + " can not be used right now.";
                 else if (driveItemMenu(slot, who, before)) result = "Used " + item + " on " + name + ".";
                 else if (!opened) result = "Items can not be used right now.";
                 else result = item + " can not be used on " + name + " here.";
@@ -1326,7 +1356,9 @@ final class FfxMenu extends FrameLayout {
     //  - then ITEM_APPLY (character) and/or ITEM_APPLY_2 (character), as the target type says
     //  - then SphereActions.ITEM_CHANGE(item, -1) takes it (and marks it used)
     static final int ITEM_SELECT = 0x0024AD98, ITEM_APPLY = 0x0024A860, ITEM_APPLY_2 = 0x0024AB48, PARTY_COUNT = 0x0023FF10,
-            PARTY_MEMBER = 0x0023FDD0, ITEM_TARGETS = 0x0067FB28, ITEM_TARGET_TYPE = 0x0067FB2D, MENU_PARTY_SETUP = 0x002403F8;
+            PARTY_MEMBER = 0x0023FDD0, ITEM_TARGETS = 0x0067FB28, ITEM_TARGET_TYPE = 0x0067FB2D, MENU_PARTY_SETUP = 0x002403F8,
+            ITEM_MODE = 0x0067FB2C;  // 1 one character, 0 the whole party (the apply routines then go through everyone themselves)
+    static final int WHOLE_PARTY = -1;
     static final int USED = 0, NOT_ON_THEM = 1, USE_MENU = 2, FAILED = 3;
 
     private int useItemDirect(int id, int who, int slot, int before) throws InterruptedException {
@@ -1334,15 +1366,23 @@ final class FfxMenu extends FrameLayout {
         // the menu's party list (who is in the party, in the menu's order) is only made when the game's menu opens: make it first
         if (SphereActions.guestCall(MENU_PARTY_SETUP, 0, 0) < 0) return USE_MENU;
         if (SphereActions.guestCall(ITEM_SELECT, id, 0) < 0) return USE_MENU;
-        final int type = DualActivity.peek1(ITEM_TARGET_TYPE, 1);
-        if (type > 2) return USE_MENU;
-        final long members = SphereActions.guestCall(PARTY_COUNT, 0, 0);
-        int index = -1;
-        for (int i = 0; i < members && i < 8 && index < 0; ++i) if (SphereActions.guestCall(PARTY_MEMBER, i, 0) == who) index = i;
-        if (index < 0) return USE_MENU;
-        if ((DualActivity.peek1(ITEM_TARGETS, 2) & (1 << index)) == 0) return NOT_ON_THEM;
-        if (type == 0 || type == 2) SphereActions.guestCall(ITEM_APPLY, who, 0);
-        if (type == 1 || type == 2) SphereActions.guestCall(ITEM_APPLY_2, who, 0);
+        final int type = DualActivity.peek1(ITEM_TARGET_TYPE, 1), mode = DualActivity.peek1(ITEM_MODE, 1);
+        if (type > 2) return USE_MENU;  // an item with a screen of its own: the game's menu
+        int target = who;
+        if (mode == 0) {
+            // the whole party: anyone it can still help is enough, and the apply routines go through everyone themselves
+            if (DualActivity.peek1(ITEM_TARGETS, 2) == 0) return NOT_ON_THEM;
+            target = (int) SphereActions.guestCall(PARTY_MEMBER, 0, 0);
+        } else {
+            if (who == WHOLE_PARTY) return USE_MENU;
+            final long members = SphereActions.guestCall(PARTY_COUNT, 0, 0);
+            int index = -1;
+            for (int i = 0; i < members && i < 8 && index < 0; ++i) if (SphereActions.guestCall(PARTY_MEMBER, i, 0) == who) index = i;
+            if (index < 0) return USE_MENU;
+            if ((DualActivity.peek1(ITEM_TARGETS, 2) & (1 << index)) == 0) return NOT_ON_THEM;
+        }
+        if (type == 0 || type == 2) SphereActions.guestCall(ITEM_APPLY, target, 0);
+        if (type == 1 || type == 2) SphereActions.guestCall(ITEM_APPLY_2, target, 0);
         SphereActions.guestCall(SphereActions.ITEM_CHANGE, id, -1);
         final int after = u16(read(INV_IDS + slot * 2, 2), 0) == id ? read(INV_COUNTS + slot, 1)[0] & 0xFF : 0;
         return after < before ? USED : FAILED;
