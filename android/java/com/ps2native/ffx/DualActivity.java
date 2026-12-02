@@ -490,6 +490,7 @@ public class DualActivity extends SDLActivity {
             }
             live.setVisibility(nativeMenuOpen() ? View.GONE : View.VISIBLE);
             if (live.getVisibility() == View.VISIBLE) live.refresh();
+            else live.whileGameMenuOpen();
         }
     }
 }

@@ -47,6 +47,9 @@ final class FfxMenu extends FrameLayout {
     static final String[] COMMANDS = {"Sphere Grid", "Item", "Ability", "Overdrive", "Equip", "Status", "Aeons", "Formation", "Config", "Help"};
     static final int CMD_ABILITY = 2, CMD_EQUIP = 4;
     static final int CMD_ITEM = 1, CMD_STATUS = 5;  // the commands this menu shows itself; the rest open the game's menu
+    static final int CMD_SPHERE = 0, PAGE_SPHERE = 101;  // the Sphere Grid: a live map (page 0 is home, so it has its own page number)
+    static final int NODE_TYPES = 119;  // entries of the game's node text table (Lv. 3 Lock ... Ultima)
+    private static final boolean[] JOINED_NOW = new boolean[7];
     // gear: 22-byte entries from GEAR_BASE (+0 name id, +2 exists, +4 owner, +5 0 weapon / 1 armor, +11 slots, +14 four ability ids,
     // 0x00FF for an empty slot); a character's weapon and armor are entry numbers at +0x25 and +0x26 of the character block (0xFF: none)
     static final int GEAR_BASE = 0x31A77C, GEAR_SIZE = 22, WEAPON = 0x25, ARMOR = 0x26;
@@ -125,6 +128,12 @@ final class FfxMenu extends FrameLayout {
     private long targetHintUntil;         // a command or entry was just picked: a target choice probably follows
     private float cropW, cropH;           // where the crop is drawn on this screen
     private int lastPromptTick = -1;  // when a battle command prompt was last seen
+    private final LinearLayout spherePage, sphereTabs;
+    private final SphereGridView sphereGrid;
+    private final TextView sphereNote;
+    private String[] nodeNames, nodeDescs;
+    private int nodeSearchTick = -100;
+    private int menuTicks;
     private int fieldTicks;           // how many refreshes in a row the field mark was seen
     private final BattleRow[] battleCards = new BattleRow[BATTLE_SLOTS];
 
@@ -285,6 +294,36 @@ final class FfxMenu extends FrameLayout {
         alp.setMargins(0, 10, 0, 0);
         abilityPage.addView(abilityScroll, alp);
         body.addView(abilityPage);
+
+        // the Sphere Grid: a tab per party member (whose activations are lit), the map, and the game's own grid for using spheres
+        spherePage = page("Sphere Grid");
+        sphereTabs = new LinearLayout(context);
+        sphereTabs.setOrientation(LinearLayout.HORIZONTAL);
+        spherePage.addView(sphereTabs, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 76));
+        FrameLayout sphereHolder = new FrameLayout(context);
+        sphereHolder.setBackground(panel(INK, INK, RIM, 14));
+        sphereHolder.setPadding(3, 3, 3, 3);
+        sphereGrid = new SphereGridView(context);
+        sphereGrid.setListener(this::nodePicked);
+        sphereHolder.addView(sphereGrid, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        sphereNote = text("The map is read from the game's own Sphere Grid the first time it is open.\n\n"
+                + "Tap \"Open the game's grid\" below, pick anyone, and close it again. After that the map is always here.", 19, TEXT, false);
+        sphereNote.setGravity(Gravity.CENTER);
+        sphereNote.setPadding(40, 0, 40, 0);
+        sphereHolder.addView(sphereNote, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout.LayoutParams shp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        shp.setMargins(0, 10, 0, 10);
+        spherePage.addView(sphereHolder, shp);
+        TextView useGrid = text("Open the game's grid (to use spheres)", 19, TEXT, true);
+        useGrid.setGravity(Gravity.CENTER);
+        useGrid.setBackground(panel(CMD_TOP, CMD_BOTTOM, GOLD, 12));
+        useGrid.setOnClickListener(v -> {
+            help.setText("Opening the Sphere Grid in the game's menu...");
+            openGameMenu(CMD_SPHERE);
+        });
+        spherePage.addView(useGrid, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 76));
+        body.addView(spherePage);
+        sphereGrid.loadLayout(context.getExternalFilesDir(null));
 
         // the battle page: whose turn, that character's commands, and a pad for submenus and targets (shown on the main screen)
         battlePage = new LinearLayout(context);
@@ -536,11 +575,12 @@ final class FfxMenu extends FrameLayout {
         return s.toString();
     }
 
-    private static byte[] encode(String s) {
+    static byte[] encode(String s) {
         byte[] b = new byte[s.length()];
         for (int i = 0; i < s.length(); ++i) {
             char c = s.charAt(i);
-            b[i] = (byte) (c >= 'A' && c <= 'Z' ? 0x50 + c - 'A' : c >= 'a' && c <= 'z' ? 0x70 + c - 'a' : c >= '0' && c <= '9' ? 0x30 + c - '0' : 0x3A);
+            b[i] = (byte) (c >= 'A' && c <= 'Z' ? 0x50 + c - 'A' : c >= 'a' && c <= 'z' ? 0x70 + c - 'a' : c >= '0' && c <= '9' ? 0x30 + c - '0'
+                    : c == '.' ? 0x48 : c == '-' ? 0x47 : c == '+' ? 0x45 : c == ',' ? 0x46 : c == '\'' ? 0x41 : 0x3A);
         }
         return b;
     }
@@ -622,6 +662,49 @@ final class FfxMenu extends FrameLayout {
             int at = DualActivity.nativeFind(join(encode("Delay Attack"), dash, encode("Delays action")), 0x100000, 0x2000000);
             if (at >= 0) commandNames = strings(at, 16000, LEARNED_BITS, 4);
         }
+    }
+
+    /** Every 100 ms while the game's own menu covers this one: the grid's layout is only in memory while the game's grid is open,
+     *  so look for it then (every 2 s), until it has been read once. */
+    void whileGameMenuOpen() {
+        if (sphereGrid.hasLayout() || ++menuTicks % 20 != 0) return;
+        if (sphereGrid.captureLayout(getContext().getExternalFilesDir(null))) sphereGrid.refreshLive();
+    }
+
+    static boolean joined(int k) {
+        return k >= 0 && k < JOINED_NOW.length && JOINED_NOW[k];
+    }
+
+    /** The node names and descriptions (name, "-", description, "-" per node type), found by the first entry. */
+    private void loadNodeNames() {
+        if (nodeNames != null || ticks - nodeSearchTick < 50) return;
+        nodeSearchTick = ticks;
+        int at = DualActivity.nativeFind(join(encode("Lv. 3 Lock"), new byte[]{0, 0x47, 0}, encode("Lv. 3 Lock is blocking")), 0x100000, 0x2000000);
+        if (at < 0) return;
+        String[] all = strings(at, 12000, NODE_TYPES * 4, 1);
+        if (all[NODE_TYPES * 4 - 2] == null) return;
+        String[] names = new String[NODE_TYPES], descs = new String[NODE_TYPES];
+        for (int k = 0; k < NODE_TYPES; ++k) {
+            names[k] = all[4 * k];
+            descs[k] = all[4 * k + 2];
+        }
+        nodeNames = names;
+        nodeDescs = descs;
+    }
+
+    /** A node on the map was tapped: what it holds and who has activated it, on the help line. */
+    private void nodePicked(int node) {
+        if (node < 0) {
+            help.setText("Drag to move, pinch or double tap to zoom, tap a node to see it.");
+            return;
+        }
+        int t = sphereGrid.type(node), bits = sphereGrid.activatedBits(node);
+        String name = nodeNames != null && t >= 0 && t < NODE_TYPES ? nodeNames[t] : "Node " + node;
+        String desc = nodeDescs != null && t >= 0 && t < NODE_TYPES ? nodeDescs[t] : "";
+        StringBuilder by = new StringBuilder();
+        for (int k = 0; k < 7; ++k)
+            if ((bits & (1 << k)) != 0) by.append(by.length() == 0 ? "" : ", ").append(NAMES[k]);
+        help.setText(name + (desc.isEmpty() || t == 1 ? "" : ": " + desc) + (by.length() > 0 ? "  (activated: " + by + ")" : ""));
     }
 
     private String gearName(int nameId, int owner) {
@@ -943,15 +1026,22 @@ final class FfxMenu extends FrameLayout {
         statusPage.setVisibility(which == CMD_STATUS ? View.VISIBLE : View.GONE);
         equipPage.setVisibility(which == CMD_EQUIP ? View.VISIBLE : View.GONE);
         abilityPage.setVisibility(which == CMD_ABILITY ? View.VISIBLE : View.GONE);
+        spherePage.setVisibility(which == PAGE_SPHERE ? View.VISIBLE : View.GONE);
         battlePage.setVisibility(which == PAGE_BATTLE ? View.VISIBLE : View.GONE);
         if (which != PAGE_BATTLE) setBattleView(VIEW_COMMANDS);
         battleKey = "";
         lastEquip = lastAbility = "";
         help.setText(which == CMD_ITEM ? "Tap an item, then who to use it on." : which == CMD_STATUS || which == CMD_EQUIP || which == CMD_ABILITY ? "Tap a name to see that character."
-                : which == PAGE_BATTLE ? "Tap a command. The pad moves through lists and targets on the main screen." : "Select a command.");
+                : which == PAGE_BATTLE ? "Tap a command. The pad moves through lists and targets on the main screen."
+                : which == PAGE_SPHERE ? "Drag to move, pinch or double tap to zoom, tap a node to see it." : "Select a command.");
         if (which == CMD_STATUS) rebuildTabs(statusTabs);
         if (which == CMD_EQUIP) rebuildTabs(equipTabs);
         if (which == CMD_ABILITY) rebuildTabs(abilityTabs);
+        if (which == PAGE_SPHERE) {
+            rebuildTabs(sphereTabs);
+            sphereGrid.refreshLive();
+            sphereGrid.setWho(statusChar);
+        }
         if (which != CMD_ITEM) {
             itemSelected = -1;
             useBar.setVisibility(View.GONE);
@@ -965,6 +1055,11 @@ final class FfxMenu extends FrameLayout {
     }
 
     private void command(int cmd) {
+        if (cmd == CMD_SPHERE) {
+            if (cards[statusChar].getVisibility() != View.VISIBLE) statusChar = firstJoined();
+            show(PAGE_SPHERE);
+            return;
+        }
         if (isLive(cmd)) {
             if (cmd != CMD_ITEM && cards[statusChar].getVisibility() != View.VISIBLE) statusChar = firstJoined();
             show(cmd);
@@ -1006,7 +1101,7 @@ final class FfxMenu extends FrameLayout {
     }
 
     private static boolean isLive(int cmd) {
-        return cmd == CMD_ITEM || cmd == CMD_STATUS || cmd == CMD_EQUIP || cmd == CMD_ABILITY;
+        return cmd == CMD_ITEM || cmd == CMD_STATUS || cmd == CMD_EQUIP || cmd == CMD_ABILITY || cmd == CMD_SPHERE;
     }
 
     private void rebuildTabs(final LinearLayout tabs) {
@@ -1020,6 +1115,7 @@ final class FfxMenu extends FrameLayout {
             tab.setOnClickListener(v -> {
                 statusChar = who;
                 rebuildTabs(tabs);
+                if (tabs == sphereTabs) sphereGrid.setWho(who);
                 lastEquip = lastAbility = "";
                 refresh();
             });
@@ -1188,6 +1284,7 @@ final class FfxMenu extends FrameLayout {
         for (int i = 0; i < NAMES.length; ++i) {
             int o = i * CHAR_SIZE;
             boolean joined = (chars[o + JOINED] & 0xFF) == 0x11;
+            JOINED_NOW[i] = joined;
             cards[i].setVisibility(joined ? View.VISIBLE : View.GONE);
             if (!joined) continue;
             int hp = u32(chars, o + HP), hpMax = u32(chars, o + HP_MAX), mp = u32(chars, o + MP), mpMax = u32(chars, o + MP_MAX);
@@ -1217,6 +1314,11 @@ final class FfxMenu extends FrameLayout {
         if (page == CMD_ITEM && ticks % 5 == 0) refreshItems();
         if (page == CMD_EQUIP && ticks % 5 == 0) refreshEquip(chars);
         if (page == CMD_ABILITY && ticks % 5 == 0) refreshAbilities(chars);
+        if (page == PAGE_SPHERE && ticks % 5 == 0) {
+            loadNodeNames();
+            sphereGrid.refreshLive();
+            sphereNote.setVisibility(sphereGrid.hasLayout() ? View.GONE : View.VISIBLE);
+        }
     }
 
     private void refreshItems() {
