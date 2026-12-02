@@ -1,11 +1,18 @@
 package com.ps2native.ffx;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RadialGradient;
+import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Shader;
+import android.os.SystemClock;
 import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
@@ -17,6 +24,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 
 /**
  * FFX's Sphere Grid, drawn live on the lower screen: every node in its place, coloured by what it holds, the ones the chosen
@@ -52,7 +60,7 @@ final class SphereGridView extends View {
     private Listener listener;
 
     // view: screen = world * scale + offset
-    private float scale = 1.0f, offX, offY;
+    private float scale = 1.5f, offX, offY;
     private boolean placed;
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG), fill = new Paint(Paint.ANTI_ALIAS_FLAG),
             ring = new Paint(Paint.ANTI_ALIAS_FLAG), label = new Paint(Paint.ANTI_ALIAS_FLAG), tag = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -63,6 +71,31 @@ final class SphereGridView extends View {
 
     static final int[] CHARACTER_COLOURS = {Color.rgb(250, 200, 70), Color.rgb(120, 200, 255), Color.rgb(230, 80, 80),
             Color.rgb(120, 140, 255), Color.rgb(255, 150, 60), Color.rgb(200, 120, 230), Color.rgb(110, 220, 120)};
+
+    // the game's art copied from its own grid (GridArt), and what is moving on the map
+    private GridArt art;
+    private int artVersion = -1;
+    private boolean[] covered = new boolean[0];
+    private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG), glow = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Rect tileSrc = new Rect();
+    private final RectF dst = new RectF();
+    private Bitmap[] roundPortraits = new Bitmap[7];
+    private static final int EFFECT_MS = 900, MOVE_MS = 650;
+    private static final int ACTIVATED = Color.rgb(176, 112, 238);
+    /** A flash on a node: activated (purple), changed (gold) or cleared (pale). */
+    private static final class Effect {
+        final int node, colour;
+        final long start;
+
+        Effect(int node, int colour, long start) {
+            this.node = node;
+            this.colour = colour;
+            this.start = start;
+        }
+    }
+    private final ArrayList<Effect> effects = new ArrayList<>();
+    private final int[] moveFrom = {-1, -1, -1, -1, -1, -1, -1};
+    private final long[] moveStart = new long[7];
 
     SphereGridView(Context c) {
         super(c);
@@ -106,7 +139,14 @@ final class SphereGridView extends View {
                 return true;
             }
         });
-        setBackgroundColor(Color.rgb(9, 16, 36));
+        setBackgroundColor(Color.rgb(14, 17, 27));
+        glow.setStyle(Paint.Style.STROKE);
+    }
+
+    /** The art copied from the game's grid; the map redraws when more of it comes in. */
+    void setArt(GridArt a) {
+        art = a;
+        invalidate();
     }
 
     void setListener(Listener l) {
@@ -302,10 +342,26 @@ final class SphereGridView extends View {
             act[i] = raw[2 * i + 1];
             if (!changed && (t[i] != types[i] || act[i] != activated[i])) changed = true;
         }
+        final boolean first = types.length != count;
         for (int k = 0; k < 7; ++k) {
             int v = (p[2 * k] & 0xFF) | (p[2 * k + 1] & 0xFF) << 8;
-            if (v != positions[k]) changed = true;
+            if (v != positions[k]) {
+                changed = true;
+                if (!first && positions[k] < count) {  // slide there
+                    moveFrom[k] = positions[k];
+                    moveStart[k] = SystemClock.uptimeMillis();
+                }
+            }
             positions[k] = v;
+        }
+        if (types.length == count) {  // not the first read: show what changed
+            final long now = SystemClock.uptimeMillis();
+            for (int i = 0; i < count; ++i) {
+                int gained = act[i] & ~activated[i] & 0x7F, lost = activated[i] & ~act[i] & 0x7F;
+                if (gained != 0) effects.add(new Effect(i, ACTIVATED, now));
+                else if (t[i] != types[i]) effects.add(new Effect(i, t[i] == 1 ? Color.rgb(200, 210, 230) : Color.rgb(250, 210, 110), now));
+                else if (lost != 0) effects.add(new Effect(i, Color.rgb(200, 210, 230), now));
+            }
         }
         types = t;
         activated = act;
@@ -314,27 +370,76 @@ final class SphereGridView extends View {
 
     // ---------------------------------------------------------------------------------------------------- drawing
 
-    /** A node's colour by what it holds (the stat or the kind of ability). */
+    /** A node's colour by what it holds (the stat or the kind of ability), for its symbol when the game's icon isn't copied yet. */
     static int colour(int t) {
-        if (t == 0 || (t >= 39 && t <= 41)) return Color.rgb(110, 110, 120);  // locks
-        if (t == 1) return Color.rgb(44, 54, 84);                            // empty
-        if (t <= 5) return Color.rgb(225, 85, 80);                           // strength
-        if (t <= 9) return Color.rgb(235, 160, 60);                          // defense
-        if (t <= 13) return Color.rgb(90, 125, 245);                         // magic
-        if (t <= 17) return Color.rgb(80, 200, 225);                         // magic defense
-        if (t <= 21) return Color.rgb(95, 205, 95);                          // agility
-        if (t <= 25) return Color.rgb(235, 220, 80);                         // luck
-        if (t <= 29) return Color.rgb(190, 190, 200);                        // evasion
-        if (t <= 33) return Color.rgb(160, 160, 175);                        // accuracy
-        if (t <= 35) return Color.rgb(120, 235, 150);                        // HP
-        if (t <= 38) return Color.rgb(185, 125, 245);                        // MP
-        if (t <= 77) return Color.rgb(245, 225, 170);                        // skills and specials
+        if (t == 0 || (t >= 39 && t <= 41)) return Color.rgb(230, 70, 70);    // locks
+        if (t == 1) return Color.rgb(120, 126, 140);                         // empty
+        if (t <= 5) return Color.rgb(235, 95, 90);                           // strength
+        if (t <= 9) return Color.rgb(240, 170, 70);                          // defense
+        if (t <= 13) return Color.rgb(110, 145, 255);                        // magic
+        if (t <= 17) return Color.rgb(90, 210, 235);                         // magic defense
+        if (t <= 21) return Color.rgb(110, 215, 110);                        // agility
+        if (t <= 25) return Color.rgb(240, 225, 90);                         // luck
+        if (t <= 29) return Color.rgb(200, 200, 215);                        // evasion
+        if (t <= 33) return Color.rgb(175, 175, 190);                        // accuracy
+        if (t <= 35) return Color.rgb(130, 240, 160);                        // HP
+        if (t <= 38) return Color.rgb(195, 140, 250);                        // MP
+        if (t <= 57) return Color.rgb(250, 230, 175);                        // skills
+        if (t <= 77) return Color.rgb(250, 190, 120);                        // specials
         if (t <= 99) return Color.rgb(250, 250, 250);                        // white magic
-        return Color.rgb(205, 150, 255);                                     // black magic
+        return Color.rgb(215, 160, 255);                                     // black magic
     }
 
     static String lockLevel(int t) {
         return t == 0 ? "3" : t == 39 ? "1" : t == 40 ? "2" : t == 41 ? "4" : null;
+    }
+
+    /** The symbol on a node drawn without the game's icon. */
+    private static String symbol(int t) {
+        String lv = lockLevel(t);
+        if (lv != null) return "L." + lv;
+        if (t == 1) return "";
+        if (t <= 5) return "St";
+        if (t <= 9) return "Df";
+        if (t <= 13) return "Mg";
+        if (t <= 17) return "MD";
+        if (t <= 21) return "Ag";
+        if (t <= 25) return "Lk";
+        if (t <= 29) return "Ev";
+        if (t <= 33) return "Ac";
+        if (t <= 35) return "H";
+        if (t <= 38) return "M";
+        if (t <= 57) return "\u25C6";
+        if (t <= 77) return "\u2605";
+        if (t <= 99) return "\u271A";
+        return "\u2726";
+    }
+
+    /** Another node type whose copied icon looks the same (the same stat or kind of ability), or -1. */
+    private static int[] family(int t) {
+        if (t >= 2 && t <= 33) { int f = 2 + (t - 2) / 4 * 4; return new int[]{f, f + 1, f + 2, f + 3}; }
+        if (t == 34 || t == 35) return new int[]{34, 35};
+        if (t >= 36 && t <= 38) return new int[]{36, 37, 38};
+        if (t >= 42 && t <= 57) return range(42, 57);
+        if (t >= 58 && t <= 77) return range(58, 77);
+        if (t >= 78 && t <= 99) return range(78, 99);
+        if (t >= 100 && t <= 118) return range(100, 118);
+        return new int[]{t};
+    }
+
+    private static int[] range(int a, int b) {
+        int[] r = new int[b - a + 1];
+        for (int i = 0; i < r.length; ++i) r[i] = a + i;
+        return r;
+    }
+
+    /** The game's icon for this node as it is now: its own type first, then one of the same family. */
+    private Bitmap icon(int t, boolean on) {
+        if (art == null) return null;
+        Bitmap b = art.sprite(t, on);
+        if (b != null) return b;
+        for (int f : family(t)) if ((b = art.sprite(f, on)) != null) return b;
+        return null;
     }
 
     @Override
@@ -346,72 +451,236 @@ final class SphereGridView extends View {
     protected void onDraw(Canvas c) {
         if (count == 0) return;
         if (!placed) centreOn(positions[who] < count ? positions[who] : 0);
-        final float r = 13f * scale;
-        // links
-        line.setColor(Color.rgb(96, 118, 170));
-        line.setStrokeWidth(Math.max(1.5f, 4f * scale));
-        for (int i = 0; i < linkA.length; ++i) {
-            int a = linkA[i], b = linkB[i], arc = linkArc[i];
-            float x1 = sx(nodeX[a]), y1 = sy(nodeY[a]), x2 = sx(nodeX[b]), y2 = sy(nodeY[b]);
-            boolean lit = (activatedBits(a) & activatedBits(b) & (1 << who)) != 0;
-            line.setColor(lit ? Color.rgb(240, 205, 110) : Color.rgb(96, 118, 170));
-            if (arc < 0 || arc >= count) {
-                c.drawLine(x1, y1, x2, y2, line);
-                continue;
-            }
-            float ox = sx(nodeX[arc]), oy = sy(nodeY[arc]);
-            double a1 = Math.atan2(y1 - oy, x1 - ox), a2 = Math.atan2(y2 - oy, x2 - ox);
-            double sweep = a2 - a1;
-            while (sweep > Math.PI) sweep -= 2 * Math.PI;
-            while (sweep < -Math.PI) sweep += 2 * Math.PI;
-            float rad = (float) Math.hypot(x1 - ox, y1 - oy);
-            oval.set(ox - rad, oy - rad, ox + rad, oy + rad);
-            path.reset();
-            path.arcTo(oval, (float) Math.toDegrees(a1), (float) Math.toDegrees(sweep), true);
-            c.drawPath(path, line);
+        final long now = SystemClock.uptimeMillis();
+        if (art != null && art.version() != artVersion) {  // which nodes stand on copied background (their links are in it)
+            artVersion = art.version();
+            covered = new boolean[count];
+            for (int i = 0; i < count; ++i) covered[i] = art.covered(nodeX[i], nodeY[i]);
+            roundPortraits = new Bitmap[7];
         }
-        // nodes
-        label.setTextSize(Math.max(10f, 15f * scale));
-        ring.setStrokeWidth(Math.max(2f, 4f * scale));
+        boolean animating = picked >= 0;
+
+        // the game's own background, where it has been copied: the small picture of all of it when zoomed out, the tiles closer in
+        if (art != null && scale < 0.6f) {
+            final float half = GridArt.OVERVIEW_UNITS / 2f;
+            dst.set(sx(-half), sy(-half), sx(half), sy(half));
+            c.drawBitmap(art.overview(), null, dst, bitmapPaint);
+        } else if (art != null) {
+            final float tilePx = GridArt.TILE_UNITS * scale;
+            int tx0 = (int) Math.floor(-offX / tilePx), ty0 = (int) Math.floor(-offY / tilePx);
+            int tx1 = (int) Math.floor((getWidth() - offX) / tilePx), ty1 = (int) Math.floor((getHeight() - offY) / tilePx);
+            for (int tx = tx0; tx <= tx1; ++tx)
+                for (int ty = ty0; ty <= ty1; ++ty) {
+                    Bitmap t = art.tile(tx, ty);
+                    if (t == null) continue;
+                    dst.set(sx(tx * GridArt.TILE_UNITS), sy(ty * GridArt.TILE_UNITS), sx((tx + 1) * GridArt.TILE_UNITS), sy((ty + 1) * GridArt.TILE_UNITS));
+                    c.drawBitmap(t, null, dst, bitmapPaint);
+                }
+        }
+
+        // links not in the copied background: pale steel lines with a dark edge, like the game's
+        final float lw = Math.max(1.5f, 2.6f * scale);
+        for (int pass = 0; pass < 2; ++pass) {
+            line.setColor(pass == 0 ? Color.argb(200, 10, 12, 20) : Color.rgb(196, 202, 218));
+            line.setStrokeWidth(pass == 0 ? lw * 2.2f : lw);
+            for (int i = 0; i < linkA.length; ++i) {
+                int a = linkA[i], b = linkB[i];
+                if (a < covered.length && b < covered.length && covered[a] && covered[b]) continue;
+                drawLink(c, i);
+            }
+        }
+
+        // nodes: the game's icon when copied, else a steel disc with the node's symbol; activated ones glow
+        final float r = GridArt.ICON_RADIUS * scale;
+        label.setTextSize(Math.max(9f, 13f * scale));
         final int bit = 1 << who;
         for (int i = 0; i < count; ++i) {
             float x = sx(nodeX[i]), y = sy(nodeY[i]);
             if (x < -r || y < -r || x > getWidth() + r || y > getHeight() + r) continue;
             int t = type(i);
             boolean on = (activatedBits(i) & bit) != 0;
-            int col = colour(t);
-            fill.setColor(on ? col : dim(col));
-            c.drawCircle(x, y, r, fill);
-            if (on) {
-                ring.setColor(Color.rgb(255, 215, 90));
-                c.drawCircle(x, y, r + ring.getStrokeWidth() / 2, ring);
+            if (art != null && art.backgroundFixed() && i < covered.length && covered[i]) {
+                // the player's full-grid picture already shows every node's icon: only an activated one gets the game's purple
+                if (on) {
+                    drawGlow(c, x, y, r * 0.98f, ACTIVATED, 230);
+                    fill.setColor(Color.argb(110, 150, 80, 230));
+                    c.drawCircle(x, y, r * 0.78f, fill);
+                }
+                continue;
             }
-            String lv = lockLevel(t);
-            if (lv != null && scale > 0.35f) c.drawText(lv, x, y + label.getTextSize() * 0.35f, label);
-            if (i == picked) {
-                ring.setColor(Color.WHITE);
-                c.drawCircle(x, y, r * 1.6f, ring);
+            Bitmap b = icon(t, on);
+            if (b != null) {
+                dst.set(x - r, y - r, x + r, y + r);
+                c.drawBitmap(b, null, dst, bitmapPaint);
+                continue;
             }
+            Bitmap other = icon(t, !on);
+            if (other != null) {  // the other state's icon, and the glow drawn here
+                dst.set(x - r, y - r, x + r, y + r);
+                c.drawBitmap(other, null, dst, bitmapPaint);
+                if (on) drawGlow(c, x, y, r * 0.95f, ACTIVATED, 150);
+                else {
+                    fill.setColor(Color.argb(120, 10, 12, 20));
+                    c.drawCircle(x, y, r * 0.8f, fill);
+                }
+                continue;
+            }
+            drawDisc(c, x, y, r * 0.82f, t, on);
         }
-        // where everyone stands: a tag beside their node, the chosen one last (on top)
-        tag.setTextSize(Math.max(18f, 20f * Math.min(1.4f, scale * 1.6f)));
+
+        // effects: a ring that spreads and fades, and a flash, where something changed
+        for (int e = effects.size() - 1; e >= 0; --e) {
+            Effect f = effects.get(e);
+            float k = (now - f.start) / (float) EFFECT_MS;
+            if (k >= 1f || f.node >= count) {
+                effects.remove(e);
+                continue;
+            }
+            animating = true;
+            float x = sx(nodeX[f.node]), y = sy(nodeY[f.node]);
+            float ease = 1f - (1f - k) * (1f - k);
+            drawGlow(c, x, y, r * (1f + 1.6f * ease), f.colour, (int) (230 * (1f - k)));
+            fill.setShader(new RadialGradient(x, y, r * 1.4f, new int[]{Color.argb((int) (200 * (1f - k)), 255, 255, 255), 0}, null,
+                    Shader.TileMode.CLAMP));
+            c.drawCircle(x, y, r * 1.4f, fill);
+            fill.setShader(null);
+        }
+
+        // the picked node: the game's cursor, a white ring with a blue glow that breathes
+        if (picked >= 0 && picked < count) {
+            float x = sx(nodeX[picked]), y = sy(nodeY[picked]);
+            float breathe = 0.5f + 0.5f * (float) Math.sin(now / 260.0);
+            drawGlow(c, x, y, r * 1.18f, Color.rgb(110, 170, 255), (int) (120 + 100 * breathe));
+            ring.setColor(Color.WHITE);
+            ring.setStrokeWidth(Math.max(2f, 2.4f * scale));
+            c.drawCircle(x, y, r * 1.18f, ring);
+        }
+
+        // where everyone stands: the game's name tag (an amber banner) with their portrait, the chosen one last (on top)
+        tag.setTextSize(Math.max(17f, 19f * Math.min(1.3f, scale)));
         for (int pass = 0; pass < 2; ++pass)
             for (int k = 0; k < 7; ++k) {
                 if ((k == who) != (pass == 1) || positions[k] >= count || !FfxMenu.joined(k)) continue;
-                int node = positions[k];
-                float x = sx(nodeX[node]) + r + 4, y = sy(nodeY[node]) - r - 4;
-                String name = FfxMenu.NAMES[k];
-                float w = tag.measureText(name) + 16, h = tag.getTextSize() + 10;
-                fill.setColor(k == who ? CHARACTER_COLOURS[k] : Color.argb(220, 30, 36, 60));
-                oval.set(x, y - h, x + w, y);
-                c.drawRoundRect(oval, 8, 8, fill);
-                tag.setColor(k == who ? Color.rgb(20, 20, 30) : CHARACTER_COLOURS[k]);
-                c.drawText(name, x + 8, y - 8, tag);
+                float x = sx(nodeX[positions[k]]), y = sy(nodeY[positions[k]]);
+                if (moveFrom[k] >= 0) {
+                    float m = (now - moveStart[k]) / (float) MOVE_MS;
+                    if (m >= 1f) moveFrom[k] = -1;
+                    else {
+                        animating = true;
+                        float e = m * m * (3 - 2 * m);
+                        float fx = sx(nodeX[moveFrom[k]]), fy = sy(nodeY[moveFrom[k]]);
+                        x = fx + (x - fx) * e;
+                        y = fy + (y - fy) * e;
+                        drawGlow(c, x, y, r * 0.7f, SphereGridView.CHARACTER_COLOURS[k], 200);
+                    }
+                }
+                drawTag(c, k, x, y, r);
             }
+        if (animating) postInvalidateOnAnimation();
     }
 
-    private static int dim(int col) {
-        return Color.rgb(Color.red(col) * 2 / 5 + 12, Color.green(col) * 2 / 5 + 14, Color.blue(col) * 2 / 5 + 26);
+    private void drawLink(Canvas c, int i) {
+        int a = linkA[i], b = linkB[i], arc = linkArc[i];
+        float x1 = sx(nodeX[a]), y1 = sy(nodeY[a]), x2 = sx(nodeX[b]), y2 = sy(nodeY[b]);
+        if (arc < 0 || arc >= count) {
+            c.drawLine(x1, y1, x2, y2, line);
+            return;
+        }
+        float ox = sx(nodeX[arc]), oy = sy(nodeY[arc]);
+        double a1 = Math.atan2(y1 - oy, x1 - ox), a2 = Math.atan2(y2 - oy, x2 - ox);
+        double sweep = a2 - a1;
+        while (sweep > Math.PI) sweep -= 2 * Math.PI;
+        while (sweep < -Math.PI) sweep += 2 * Math.PI;
+        float rad = (float) Math.hypot(x1 - ox, y1 - oy);
+        oval.set(ox - rad, oy - rad, ox + rad, oy + rad);
+        path.reset();
+        path.arcTo(oval, (float) Math.toDegrees(a1), (float) Math.toDegrees(sweep), true);
+        c.drawPath(path, line);
+    }
+
+    /** A soft ring of light. */
+    private void drawGlow(Canvas c, float x, float y, float rad, int colour, int alpha) {
+        if (alpha <= 0) return;
+        float width = Math.max(3f, rad * 0.35f);
+        glow.setStrokeWidth(width);
+        glow.setShader(new RadialGradient(x, y, rad + width, new int[]{0, Color.argb(alpha, Color.red(colour), Color.green(colour),
+                Color.blue(colour)), 0}, new float[]{(rad - width) / (rad + width), rad / (rad + width), 1f}, Shader.TileMode.CLAMP));
+        c.drawCircle(x, y, rad, glow);
+        glow.setShader(null);
+    }
+
+    /** A node without the game's icon: a steel disc with a rim, its symbol in its colour; purple light when activated. */
+    private void drawDisc(Canvas c, float x, float y, float rad, int t, boolean on) {
+        if (on) drawGlow(c, x, y, rad * 1.05f, ACTIVATED, 210);
+        fill.setShader(new LinearGradient(x, y - rad, x, y + rad, on ? Color.rgb(150, 100, 210) : Color.rgb(78, 84, 100),
+                on ? Color.rgb(70, 36, 120) : Color.rgb(26, 29, 40), Shader.TileMode.CLAMP));
+        c.drawCircle(x, y, rad, fill);
+        fill.setShader(null);
+        ring.setStrokeWidth(Math.max(1.5f, rad * 0.14f));
+        ring.setColor(on ? Color.rgb(220, 190, 255) : Color.rgb(150, 156, 172));
+        c.drawCircle(x, y, rad, ring);
+        String sym = symbol(t);
+        if (sym.isEmpty() || scale < 0.4f) return;
+        label.setColor(lockLevel(t) != null ? Color.rgb(240, 90, 90) : on ? Color.WHITE : colour(t));
+        label.setTextSize(rad * (sym.length() > 2 ? 0.62f : sym.length() > 1 ? 0.78f : 1.0f));
+        c.drawText(sym, x, y + label.getTextSize() * 0.36f, label);
+        label.setColor(Color.WHITE);
+    }
+
+    /** The game's name tag: an amber banner with a slanted end above and right of the node, the portrait in a ring at its start. */
+    private void drawTag(Canvas c, int k, float x, float y, float r) {
+        String name = FfxMenu.NAMES[k];
+        float th = tag.getTextSize() + 12, tw = tag.measureText(name) + 30;
+        float left = x + r * 0.55f, bottom = y - r * 0.55f, top = bottom - th;
+        Bitmap face = portrait(k, (int) (th * 1.5f));
+        float faceR = face != null ? th * 0.75f : 0;
+        float bx = left + (face != null ? faceR * 1.4f : 0);
+        path.reset();
+        path.moveTo(bx - 6, top);
+        path.lineTo(bx + tw + th * 0.45f, top);
+        path.lineTo(bx + tw, bottom);
+        path.lineTo(bx - 6, bottom);
+        path.close();
+        boolean chosen = k == who;
+        fill.setShader(new LinearGradient(0, top, 0, bottom, chosen ? Color.rgb(196, 110, 40) : Color.rgb(120, 64, 28),
+                chosen ? Color.rgb(110, 50, 14) : Color.rgb(60, 30, 12), Shader.TileMode.CLAMP));
+        c.drawPath(path, fill);
+        fill.setShader(null);
+        ring.setStrokeWidth(2f);
+        ring.setColor(chosen ? Color.rgb(255, 214, 130) : Color.argb(170, 230, 180, 120));
+        c.drawPath(path, ring);
+        tag.setColor(Color.argb(200, 0, 0, 0));
+        c.drawText(name, bx + 9, bottom - 7, tag);
+        tag.setColor(Color.WHITE);
+        c.drawText(name, bx + 8, bottom - 8, tag);
+        if (face != null) {
+            float fx = left + faceR * 0.6f, fy = (top + bottom) / 2f;
+            dst.set(fx - faceR, fy - faceR, fx + faceR, fy + faceR);
+            c.drawBitmap(face, null, dst, bitmapPaint);
+            ring.setStrokeWidth(3f);
+            ring.setColor(chosen ? Color.rgb(255, 214, 130) : Color.rgb(220, 224, 240));
+            c.drawCircle(fx, fy, faceR, ring);
+        }
+    }
+
+    /** The character's portrait in a circle, size pixels across (made once per size), or null before it is copied. */
+    private Bitmap portrait(int k, int size) {
+        if (art == null || art.portraits[k] == null || size < 8) return null;
+        Bitmap have = roundPortraits[k];
+        if (have != null && have.getWidth() == size) return have;
+        Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(out);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        Bitmap src = art.portraits[k];
+        BitmapShader shader = new BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+        android.graphics.Matrix m = new android.graphics.Matrix();
+        float s = size / (float) Math.min(src.getWidth(), src.getHeight());
+        m.setScale(s, s);
+        shader.setLocalMatrix(m);
+        p.setShader(shader);
+        c.drawCircle(size / 2f, size / 2f, size / 2f, p);
+        roundPortraits[k] = out;
+        return out;
     }
 
     private float sx(float x) {

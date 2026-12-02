@@ -1,20 +1,27 @@
 package com.ps2native.ffx;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.PixelFormat;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Drawable;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -87,10 +94,10 @@ final class FfxMenu extends FrameLayout {
     static final int[] ABILITY_GROUP_START = {0, 16, 37, 59, 78};
 
     // colours: deep blue panels, pale text, a gold accent
-    static final int INK = Color.rgb(9, 16, 36), PANEL_TOP = Color.rgb(34, 58, 112), PANEL_BOTTOM = Color.rgb(18, 30, 66),
-            RIM = Color.rgb(120, 150, 215), TEXT = Color.rgb(238, 242, 252), DIM = Color.rgb(160, 174, 210), GOLD = Color.rgb(240, 200, 96),
-            HP_COL = Color.rgb(110, 214, 140), MP_COL = Color.rgb(110, 160, 245), OD_COL = Color.rgb(240, 150, 70), CMD_TOP = Color.rgb(78, 70, 150),
-            CMD_BOTTOM = Color.rgb(44, 36, 100), KO_COL = Color.rgb(230, 100, 100);
+    static final int INK = Color.rgb(8, 10, 30), PANEL_TOP = Color.rgb(46, 56, 150), PANEL_BOTTOM = Color.rgb(16, 20, 70),
+            RIM = Color.rgb(178, 184, 255), TEXT = Color.rgb(238, 242, 252), DIM = Color.rgb(160, 174, 210), GOLD = Color.rgb(240, 200, 96),
+            HP_COL = Color.rgb(110, 214, 140), MP_COL = Color.rgb(110, 160, 245), OD_COL = Color.rgb(240, 150, 70), CMD_TOP = Color.rgb(96, 74, 178),
+            CMD_BOTTOM = Color.rgb(44, 28, 112), KO_COL = Color.rgb(230, 100, 100);
 
     interface Host {
         ExecutorService presses();       // where button presses for the game run, one after another
@@ -135,7 +142,7 @@ final class FfxMenu extends FrameLayout {
     private String[] nodeNames, nodeDescs;
     private int nodeSearchTick = -100;
     private int menuTicks;
-    private TextView sphereActivate, sphereMove, sphereOther;
+    private TextView sphereActivate, sphereMove, sphereOther, sphereCopy;
     private LinearLayout sphereBar, sphereChoices;  // the buttons under the map, and the special spheres that fit (Other spheres)
     private HorizontalScrollView sphereChoiceScroll;
     private int itemModeFor = -1;          // the item whose mode the game was asked for (selectItem)
@@ -143,11 +150,14 @@ final class FfxMenu extends FrameLayout {
     private int activateSphere;  // the sphere the Activate button uses
     private int fieldTicks;           // how many refreshes in a row the field mark was seen
     private final BattleRow[] battleCards = new BattleRow[BATTLE_SLOTS];
+    final GridArt art;                // the game's portraits and Sphere Grid art, copied from its own screens
+    private SurfaceView gameView;     // where the game's menu is drawn on this screen (for copying it)
 
     FfxMenu(Context context, Host host) {
         super(context);
         this.host = host;
         setBackgroundColor(INK);
+        art = new GridArt(context.getExternalFilesDir(null));
 
         column = new LinearLayout(context);
         column.setOrientation(LinearLayout.VERTICAL);
@@ -312,6 +322,9 @@ final class FfxMenu extends FrameLayout {
         sphereHolder.setPadding(3, 3, 3, 3);
         sphereGrid = new SphereGridView(context);
         sphereGrid.setListener(this::nodePicked);
+        sphereGrid.setArt(art);
+        art.setRedraw(sphereGrid::invalidate);
+        art.setOnChange(this::artChanged);
         sphereHolder.addView(sphereGrid, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         sphereNote = text("The map is read from the game's own Sphere Grid the first time it is open.\n\n"
                 + "Tap \"Open the game's grid\" below, pick anyone, and close it again. After that the map is always here.", 19, TEXT, false);
@@ -327,8 +340,9 @@ final class FfxMenu extends FrameLayout {
         sphereActivate = text("", 18, GOLD, true);
         sphereMove = text("", 18, TEXT, true);
         sphereOther = text("Other spheres", 18, TEXT, true);
+        sphereCopy = text("Copy the game's art", 18, TEXT, true);
         TextView useGrid = text("Game's grid", 18, TEXT, true);
-        TextView[] barButtons = {sphereActivate, sphereMove, sphereOther, useGrid};
+        TextView[] barButtons = {sphereActivate, sphereMove, sphereOther, sphereCopy, useGrid};
         for (TextView b : barButtons) {
             b.setGravity(Gravity.CENTER);
             b.setSingleLine(true);
@@ -344,6 +358,7 @@ final class FfxMenu extends FrameLayout {
         sphereMove.setVisibility(View.GONE);
         sphereOther.setVisibility(View.GONE);
         sphereOther.setOnClickListener(v -> showSphereChoices(true));
+        sphereCopy.setOnClickListener(v -> copyGridArt());
         sphereActivate.setOnClickListener(v -> sphereAction(true));
         sphereMove.setOnClickListener(v -> sphereAction(false));
         useGrid.setOnClickListener(v -> {
@@ -439,14 +454,105 @@ final class FfxMenu extends FrameLayout {
         t.setTextSize(sp);
         t.setTextColor(color);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setShadowLayer(4f, 2f, 2f, Color.argb(230, 0, 0, 0));
         return t;
     }
 
-    static GradientDrawable panel(int top, int bottom, int rim, float radius) {
-        GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[]{top, bottom});
-        d.setCornerRadius(radius);
-        d.setStroke(2, rim);
-        return d;
+    static Drawable panel(int top, int bottom, int rim, float radius) {
+        return new GamePanel(top, bottom, rim, radius);
+    }
+
+    /**
+     * A panel in the style of the game's menus: a gradient, a sheen over its top part, a pale rim and a soft glow of the rim's colour
+     * just inside it.
+     */
+    static final class GamePanel extends Drawable {
+        private final int top, bottom, rim;
+        private final float radius;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF r = new RectF();
+
+        GamePanel(int top, int bottom, int rim, float radius) {
+            this.top = top;
+            this.bottom = bottom;
+            this.rim = rim;
+            this.radius = radius;
+        }
+
+        @Override
+        public void draw(Canvas c) {
+            final android.graphics.Rect b = getBounds();
+            r.set(b.left + 2, b.top + 2, b.right - 2, b.bottom - 2);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(0, r.top, 0, r.bottom, top, bottom, Shader.TileMode.CLAMP));
+            c.drawRoundRect(r, radius, radius, paint);
+            // the sheen
+            paint.setShader(new LinearGradient(0, r.top, 0, r.top + r.height() * 0.5f, Color.argb(46, 255, 255, 255), 0, Shader.TileMode.CLAMP));
+            c.drawRoundRect(r, radius, radius, paint);
+            paint.setShader(null);
+            // the rim's glow inside, then the rim
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(7f);
+            paint.setColor(Color.argb(70, Color.red(rim), Color.green(rim), Color.blue(rim)));
+            r.inset(3f, 3f);
+            c.drawRoundRect(r, Math.max(0, radius - 3), Math.max(0, radius - 3), paint);
+            r.inset(-3f, -3f);
+            paint.setStrokeWidth(2.5f);
+            paint.setColor(lighter(rim));
+            c.drawRoundRect(r, radius, radius, paint);
+        }
+
+        private static int lighter(int c) {
+            return Color.rgb((Color.red(c) + 255 * 2) / 3, (Color.green(c) + 255 * 2) / 3, (Color.blue(c) + 255 * 2) / 3);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+        }
+
+        @Override
+        public void setColorFilter(ColorFilter cf) {
+        }
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    /** A portrait as the game frames it on its status screens: rounded corners and a pale edge, size pixels across. */
+    static Bitmap face(Bitmap src, int size) {
+        Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(out);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        BitmapShader shader = new BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+        android.graphics.Matrix m = new android.graphics.Matrix();
+        float k = size / (float) Math.min(src.getWidth(), src.getHeight());
+        m.setScale(k, k);
+        shader.setLocalMatrix(m);
+        p.setShader(shader);
+        final float rad = size * 0.16f;
+        RectF r = new RectF(1.5f, 1.5f, size - 1.5f, size - 1.5f);
+        c.drawRoundRect(r, rad, rad, p);
+        p.setShader(null);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(3f);
+        p.setColor(Color.rgb(226, 230, 255));
+        c.drawRoundRect(r, rad, rad, p);
+        return out;
+    }
+
+    /** New art from the game: the portraits go onto the cards, tabs and battle rows, and the map redraws. */
+    private void artChanged() {
+        sphereGrid.invalidate();
+        updateSphereButtons(sphereGrid.picked());
+        for (int i = 0; i < cards.length; ++i) cards[i].setFace(art.portraits[i]);
+        for (LinearLayout tabs : new LinearLayout[]{statusTabs, equipTabs, abilityTabs, sphereTabs})
+            if (tabs.getChildCount() > 0) rebuildTabs(tabs);
+    }
+
+    void setGameView(SurfaceView v) {
+        gameView = v;
     }
 
     /** A page with a title bar and a Back button; the caller adds its contents. */
@@ -510,6 +616,15 @@ final class FfxMenu extends FrameLayout {
     final class Card extends LinearLayout {
         final TextView name, level, hp, mp;
         final Bar hpBar, mpBar, odBar;
+        final ImageView faceView;
+        private Bitmap faceFrom;
+
+        void setFace(Bitmap b) {
+            if (b == faceFrom) return;
+            faceFrom = b;
+            faceView.setVisibility(b == null ? GONE : VISIBLE);
+            if (b != null) faceView.setImageBitmap(face(b, 208));
+        }
 
         Card(Context c, String who) {
             super(c);
@@ -517,6 +632,11 @@ final class FfxMenu extends FrameLayout {
             setGravity(Gravity.CENTER_VERTICAL);
             setPadding(22, 6, 22, 6);
             setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 14));
+            faceView = new ImageView(c);
+            faceView.setVisibility(GONE);
+            LayoutParams flp = new LayoutParams(104, 104);
+            flp.setMargins(0, 0, 18, 0);
+            addView(faceView, flp);
             LinearLayout left = new LinearLayout(c);
             left.setOrientation(VERTICAL);
             name = text(who, 21, TEXT, true);
@@ -546,13 +666,27 @@ final class FfxMenu extends FrameLayout {
     final class BattleRow extends LinearLayout {
         final TextView name, hp, mp;
         final Bar hpBar, mpBar;
+        final ImageView faceView;
+        private Bitmap faceFrom;
+
+        void setFace(Bitmap b) {
+            if (b == faceFrom) return;
+            faceFrom = b;
+            faceView.setVisibility(b == null ? GONE : VISIBLE);
+            if (b != null) faceView.setImageBitmap(face(b, 112));
+        }
 
         BattleRow(Context c) {
             super(c);
             setOrientation(HORIZONTAL);
             setGravity(Gravity.CENTER_VERTICAL);
-            setPadding(20, 4, 20, 8);
+            setPadding(14, 4, 20, 8);
             setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 12));
+            faceView = new ImageView(c);
+            faceView.setVisibility(GONE);
+            LayoutParams flp = new LayoutParams(56, 56);
+            flp.setMargins(0, 0, 12, 0);
+            addView(faceView, flp);
             name = text("", 20, TEXT, true);
             addView(name, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
             hp = text("", 16, TEXT, false);
@@ -704,6 +838,7 @@ final class FfxMenu extends FrameLayout {
     /** Every 100 ms while the game's own menu covers this one: the grid's layout is only in memory while the game's grid is open,
      *  so look for it then (every 2 s), until it has been read once. */
     void whileGameMenuOpen() {
+        art.tick(gameView, sphereGrid);
         if (sphereGrid.hasLayout() || ++menuTicks % 20 != 0) return;
         if (sphereGrid.captureLayout(getContext().getExternalFilesDir(null))) sphereGrid.refreshLive();
     }
@@ -762,6 +897,7 @@ final class FfxMenu extends FrameLayout {
         sphereMove.setVisibility(View.GONE);
         sphereOther.setVisibility(View.GONE);
         showSphereChoices(false);
+        sphereCopy.setVisibility(node < 0 && !busy && sphereGrid.hasLayout() && !art.backgroundFixed() ? View.VISIBLE : View.GONE);
         if (node < 0 || busy || !sphereGrid.hasLayout() || !joined(statusChar)) return;
         if (!specialsFor(node).isEmpty()) sphereOther.setVisibility(View.VISIBLE);
         loadItemTable();  // for the sphere's name
@@ -810,6 +946,32 @@ final class FfxMenu extends FrameLayout {
                 busy = false;
                 sphereGrid.refreshLive();
                 if (!activate) sphereGrid.setWho(who);
+                help.setText(text);
+                updateSphereButtons(sphereGrid.picked());
+            });
+        });
+    }
+
+    /** Copy the game's art: the game's grid opens and its cursor goes over the whole grid while GridArt copies it (about two minutes). */
+    private void copyGridArt() {
+        if (busy || !sphereGrid.hasLayout()) return;
+        busy = true;
+        final int who = joined(statusChar) ? statusChar : firstJoined();
+        sphereCopy.setVisibility(View.GONE);
+        help.setText("Copying the game's Sphere Grid art (about two minutes)...");
+        host.presses().execute(() -> {
+            String result;
+            try {
+                String failed = SphereActions.sweepGrid(sphereGrid, art, who, f -> post(() -> help.setText(
+                        "Copying the game's Sphere Grid art... " + Math.round(f * 100) + "%")));
+                result = failed != null ? failed : "The map now has the game's own background and icons.";
+            } catch (InterruptedException e) {
+                result = "";
+            }
+            final String text = result;
+            post(() -> {
+                busy = false;
+                sphereGrid.invalidate();
                 help.setText(text);
                 updateSphereButtons(sphereGrid.picked());
             });
@@ -1182,6 +1344,7 @@ final class FfxMenu extends FrameLayout {
             final int o = ch * CHAR_SIZE, v = i * BATTLE_SLOT;
             final int hp = u32(vals, v), mp = u32(vals, v + BATTLE_MP), hpMax = u32(chars, o + HP_MAX), mpMax = u32(chars, o + MP_MAX);
             c.name.setText(NAMES[ch]);
+            c.setFace(art.portraits[ch]);
             c.name.setTextColor(hp == 0 ? KO_COL : ch == turn ? GOLD : TEXT);
             c.hp.setText("HP " + hp + "/" + hpMax);
             c.mp.setText("MP " + mp + "/" + mpMax);
@@ -1308,6 +1471,14 @@ final class FfxMenu extends FrameLayout {
             final int who = i;
             TextView tab = text(NAMES[i], 18, i == statusChar ? INK : TEXT, true);
             tab.setGravity(Gravity.CENTER);
+            if (art.portraits[i] != null) {
+                BitmapDrawable d = new BitmapDrawable(getResources(), face(art.portraits[i], 50));
+                d.setBounds(0, 0, 50, 50);
+                tab.setCompoundDrawables(d, null, null, null);
+                tab.setCompoundDrawablePadding(6);
+                tab.setPadding(12, 0, 8, 0);
+                if (i == statusChar) tab.setShadowLayer(0, 0, 0, 0);
+            }
             tab.setBackground(i == statusChar ? panel(GOLD, Color.rgb(200, 150, 60), GOLD, 12) : panel(CMD_TOP, CMD_BOTTOM, RIM, 12));
             tab.setOnClickListener(v -> {
                 statusChar = who;

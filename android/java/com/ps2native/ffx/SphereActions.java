@@ -273,6 +273,132 @@ final class SphereActions {
         return null;
     }
 
+    // ---------------------------------------------------------------------------------------------------- copying the grid's art
+
+    /**
+     * Opens the game's grid for `who` and moves its cursor over the whole grid, a pause in each part, so GridArt copies all of it
+     * (the background, every node's icon). In the game's grid the d-pad moves the cursor to the nearest node in that direction,
+     * linked or not. `progress` gets the share done (0 to 1). Returns null when done, otherwise a message.
+     */
+    static String sweepGrid(SphereGridView g, GridArt art, int who, java.util.function.Consumer<Float> progress) throws InterruptedException {
+        final int base = openGrid(g, who);
+        if (base < 0) {
+            closeMenu();
+            return "The Sphere Grid could not be opened right now.";
+        }
+        try {
+            // one node in each part of the grid, row by row (back and forth): parts a little smaller than what the screen shows
+            float x0 = Float.MAX_VALUE, y0 = Float.MAX_VALUE, x1 = -Float.MAX_VALUE, y1 = -Float.MAX_VALUE;
+            for (int i = 0; i < g.nodeCount(); ++i) {
+                x0 = Math.min(x0, g.nodeX(i));
+                y0 = Math.min(y0, g.nodeY(i));
+                x1 = Math.max(x1, g.nodeX(i));
+                y1 = Math.max(y1, g.nodeY(i));
+            }
+            final float cw = 330f, ch = 230f;
+            java.util.ArrayList<Integer> stops = new java.util.ArrayList<>();
+            int row = 0;
+            for (float cy = y0; cy <= y1 + ch / 2; cy += ch, ++row) {
+                java.util.ArrayList<Integer> line = new java.util.ArrayList<>();
+                for (float cx = x0; cx <= x1 + cw / 2; cx += cw) {
+                    int best = -1;
+                    float bestD = Float.MAX_VALUE;
+                    for (int i = 0; i < g.nodeCount(); ++i) {
+                        float dx = g.nodeX(i) - cx, dy = g.nodeY(i) - cy;
+                        if (Math.abs(dx) > cw * 0.75f || Math.abs(dy) > ch * 0.75f) continue;
+                        float d = dx * dx + dy * dy;
+                        if (d < bestD) {
+                            bestD = d;
+                            best = i;
+                        }
+                    }
+                    if (best >= 0 && !stops.contains(best) && !line.contains(best)) line.add(best);
+                }
+                if (row % 2 == 1) java.util.Collections.reverse(line);
+                stops.addAll(line);
+            }
+            int party = 0;
+            for (int k = 0; k < 7; ++k) if (FfxMenu.joined(k)) ++party;
+            final float steps = stops.size() + party + 10;
+            for (int k = 0; k < stops.size(); ++k) {
+                if (peek(FfxMenu.MENU_STATE, 1) != MENU_SPHERE_GRID) return "The game's grid closed.";
+                final int stop = stops.get(k);
+                lookAt(g, base, stop);
+                waitForShot(art);
+                // the cursor ring hides its own node: one node over (toward the clear side of the screen) and again
+                DualActivity.press(g.nodeX(stop) < -1000 ? DualActivity.RIGHT : DualActivity.LEFT);
+                waitForShot(art);
+                progress.accept((k + 1) / steps);
+            }
+            // what is still not copied (at nodes and halfway along links): from a node beside it, so it shows on the clear side
+            java.util.ArrayList<float[]> gaps = new java.util.ArrayList<>();
+            for (int i = 0; i < g.nodeCount(); ++i) gaps.add(new float[]{g.nodeX(i), g.nodeY(i)});
+            for (int i = 0; i < g.linkCount(); ++i)
+                gaps.add(new float[]{(g.nodeX(g.linkA(i)) + g.nodeX(g.linkB(i))) / 2, (g.nodeY(g.linkA(i)) + g.nodeY(g.linkB(i))) / 2});
+            int extra = 0;
+            for (float[] gap : gaps) {
+                if (extra >= 40 || art.covered(gap[0], gap[1])) continue;
+                final boolean west = gap[0] < -1000;
+                int best = -1;
+                float bestD = Float.MAX_VALUE;
+                for (int i = 0; i < g.nodeCount(); ++i) {
+                    float dx = west ? g.nodeX(i) - gap[0] : gap[0] - g.nodeX(i), dy = gap[1] - g.nodeY(i);
+                    if (dx < 70 || dx > 220 || Math.abs(dy) > 120) continue;
+                    float d = Math.abs(dx - 140) + Math.abs(dy);
+                    if (d < bestD) {
+                        bestD = d;
+                        best = i;
+                    }
+                }
+                if (best < 0) continue;
+                lookAt(g, base, best);
+                waitForShot(art);
+                ++extra;
+                progress.accept((stops.size() + Math.min(10, extra / 4f)) / steps);
+            }
+            // everyone's portrait: R1 goes to the next character's grid
+            for (int k = 1; k < party; ++k) {
+                DualActivity.press(DualActivity.R1);
+                waitForShot(art);
+                Thread.sleep(600);
+                waitForShot(art);  // a second look, in case the first was taken while the portrait changed over
+                progress.accept((stops.size() + 10 + k) / steps);
+            }
+            return null;
+        } finally {
+            closeGrid(base);
+        }
+    }
+
+    /** Until GridArt has taken and looked at another picture (the camera has settled), at most 4 s. */
+    private static void waitForShot(GridArt art) throws InterruptedException {
+        final int before = art.shots();
+        for (int t = 0; t < 40 && art.shots() == before; ++t) Thread.sleep(100);
+    }
+
+    /** The game's grid cursor toward `target`, one d-pad press at a time, until it is there or stops getting closer. */
+    private static void lookAt(SphereGridView g, int base, int target) throws InterruptedException {
+        int stuck = 0;
+        for (int step = 0; step < 60 && stuck < 3; ++step) {
+            final int at = peek(base + CURSOR, 2);
+            if (at == target || at >= g.nodeCount()) return;
+            final double dx = g.nodeX(target) - g.nodeX(at), dy = g.nodeY(target) - g.nodeY(at), far = Math.hypot(dx, dy);
+            if (far < 60) return;  // close enough: the screen shows it all
+            final double angle = Math.atan2(dy, dx);
+            boolean closer = false;
+            for (double a : new double[]{angle, angle + Math.PI / 4, angle - Math.PI / 4}) {
+                DualActivity.press(direction(a));
+                Thread.sleep(170);
+                int now = peek(base + CURSOR, 2);
+                if (now != at && now < g.nodeCount() && Math.hypot(g.nodeX(target) - g.nodeX(now), g.nodeY(target) - g.nodeY(now)) < far) {
+                    closer = true;
+                    break;
+                }
+            }
+            stuck = closer ? 0 : stuck + 1;
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------------- the two actions
 
     /** Activates `node` for character `who` with sphere `sphere` (the node is next to where they stand). Returns what happened. */

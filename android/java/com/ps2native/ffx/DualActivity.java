@@ -487,6 +487,7 @@ public class DualActivity extends SDLActivity {
             root.addView(gameMenu, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
             live = new FfxMenu(getContext(), () -> presses);
+            live.setGameView(gameMenu);
             root.addView(live, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             setContentView(root);
         }
