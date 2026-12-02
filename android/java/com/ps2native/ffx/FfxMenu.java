@@ -189,7 +189,7 @@ final class FfxMenu extends FrameLayout {
         for (int i = 0; i < NAMES.length; ++i) {
             cards[i] = new Card(context, NAMES[i]);
             final int who = i;
-            cards[i].setOnClickListener(v -> openStatus(who));
+            cards[i].setOnClickListener(tick(v -> openStatus(who)));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
             lp.setMargins(0, 4, 0, 4);
             partyColumn.addView(cards[i], lp);
@@ -204,7 +204,7 @@ final class FfxMenu extends FrameLayout {
             b.setGravity(Gravity.CENTER_VERTICAL);
             b.setPadding(26, 0, 12, 0);
             b.setBackground(panel(CMD_TOP, CMD_BOTTOM, isLive(cmd) ? GOLD : RIM, 12));
-            b.setOnClickListener(v -> command(cmd));
+            b.setOnClickListener(tick(v -> command(cmd)));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
             lp.setMargins(0, 4, 0, 4);
             commands.addView(b, lp);
@@ -235,7 +235,7 @@ final class FfxMenu extends FrameLayout {
                 TextView count = text("", 18, GOLD, true);
                 cell.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 cell.addView(count);
-                cell.setOnClickListener(v -> selectItem(slot));
+                cell.setOnClickListener(tick(v -> selectItem(slot)));
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 72, 1f);
                 lp.setMargins(4, 4, 4, 4);
                 r.addView(cell, lp);
@@ -357,11 +357,12 @@ final class FfxMenu extends FrameLayout {
         sphereActivate.setVisibility(View.GONE);
         sphereMove.setVisibility(View.GONE);
         sphereOther.setVisibility(View.GONE);
-        sphereOther.setOnClickListener(v -> showSphereChoices(true));
-        sphereCopy.setOnClickListener(v -> copyGridArt());
-        sphereActivate.setOnClickListener(v -> sphereAction(true));
-        sphereMove.setOnClickListener(v -> sphereAction(false));
+        sphereOther.setOnClickListener(tick(v -> showSphereChoices(true)));
+        sphereCopy.setOnClickListener(tick(v -> copyGridArt()));
+        sphereActivate.setOnClickListener(tick(v -> sphereAction(true)));
+        sphereMove.setOnClickListener(tick(v -> sphereAction(false)));
         useGrid.setOnClickListener(v -> {
+            gameSound(SOUND_SELECT);
             help.setText("Opening the Sphere Grid in the game's menu...");
             openGameMenu(CMD_SPHERE);
         });
@@ -565,7 +566,7 @@ final class FfxMenu extends FrameLayout {
         TextView back = text("◀  Back", 18, TEXT, true);
         back.setGravity(Gravity.CENTER);
         back.setBackground(panel(CMD_TOP, CMD_BOTTOM, RIM, 12));
-        back.setOnClickListener(v -> show(0));
+        back.setOnClickListener(cancel(v -> show(0)));
         bar.addView(back, new LinearLayout.LayoutParams(190, 64));
         TextView t = text(title, 22, GOLD, true);
         t.setPadding(26, 0, 0, 0);
@@ -869,10 +870,27 @@ final class FfxMenu extends FrameLayout {
     // the sound driver on the IOP (sent each frame through RPC server 0x1000, function 0). Found with PS2_TRACE_RPC and a write watch
     // on the queue at 0x680600. 1 is the cursor tick (every move and X in the menus and the Sphere Grid), 4 cancel, 0x50 a node
     // activated in the Sphere Grid, 0x51 a step when moving there. They play with the game's menu closed too (key-ons seen).
-    static final int SOUND_PLAY = 0x0024FF80, SOUND_SELECT = 1, SOUND_ACTIVATE = 0x50, SOUND_MOVE = 0x51;
+    static final int SOUND_PLAY = 0x0024FF80, SOUND_SELECT = 1, SOUND_ERROR = 3, SOUND_CANCEL = 4, SOUND_ACTIVATE = 0x50,
+            SOUND_MOVE = 0x51, SOUND_ITEM = 0x62;  // 3 the buzzer (an item refused), 0x62 an item used (both from the Item screen)
 
     static void gameSound(int id) {
         DualActivity.nativeGuestCall(SOUND_PLAY, 0, id, 0x3F, 0x7F);
+    }
+
+    /** A tap with the game's cursor tick first. */
+    private static View.OnClickListener tick(View.OnClickListener l) {
+        return v -> {
+            gameSound(SOUND_SELECT);
+            l.onClick(v);
+        };
+    }
+
+    /** Back: the game's cancel sound first. */
+    private static View.OnClickListener cancel(View.OnClickListener l) {
+        return v -> {
+            gameSound(SOUND_CANCEL);
+            l.onClick(v);
+        };
     }
 
     /** The game's step sound once per node along a move (the map's slide takes about MOVE_MS), at most eight. */
@@ -973,7 +991,7 @@ final class FfxMenu extends FrameLayout {
                 if (done[0]) {
                     if (activate) gameSound(SOUND_ACTIVATE);
                     else moveSounds(stepsOut[0]);
-                }
+                } else if (!text.isEmpty()) gameSound(SOUND_ERROR);
                 sphereGrid.refreshLive();
                 if (!activate) sphereGrid.glideTo(sphereGrid.position(who));
                 help.setText(text);
@@ -1035,11 +1053,11 @@ final class FfxMenu extends FrameLayout {
         List<Integer> spheres = node < 0 ? new ArrayList<>() : specialsFor(node);
         for (int sphere : spheres) {
             TextView b = text(itemName(sphere) + " " + itemCount(sphere), 18, GOLD, true);
-            b.setOnClickListener(v -> useSpecialSphere(sphere));
+            b.setOnClickListener(tick(v -> useSpecialSphere(sphere)));
             addChoice(b);
         }
         TextView back = text("Back", 18, TEXT, true);
-        back.setOnClickListener(v -> showSphereChoices(false));
+        back.setOnClickListener(cancel(v -> showSphereChoices(false)));
         addChoice(back);
         help.setText(spheres.isEmpty() ? "No special sphere fits there." : "Which sphere?");
     }
@@ -1088,7 +1106,7 @@ final class FfxMenu extends FrameLayout {
                 if (special[0]) {
                     if (sphere >= SphereActions.RETURN) gameSound(SOUND_MOVE);
                     else gameSound(SOUND_ACTIVATE);
-                }
+                } else if (!text.isEmpty()) gameSound(SOUND_ERROR);
                 sphereGrid.refreshLive();
                 if (sphere >= SphereActions.RETURN) sphereGrid.glideTo(sphereGrid.position(who));
                 help.setText(text);
@@ -1517,6 +1535,7 @@ final class FfxMenu extends FrameLayout {
             }
             tab.setBackground(i == statusChar ? panel(GOLD, Color.rgb(200, 150, 60), GOLD, 12) : panel(CMD_TOP, CMD_BOTTOM, RIM, 12));
             tab.setOnClickListener(v -> {
+                gameSound(SOUND_SELECT);
                 statusChar = who;
                 rebuildTabs(tabs);
                 if (tabs == sphereTabs) {
@@ -1575,7 +1594,7 @@ final class FfxMenu extends FrameLayout {
             TextView b = text("The whole party", 18, TEXT, true);
             b.setGravity(Gravity.CENTER);
             b.setBackground(panel(CMD_TOP, CMD_BOTTOM, GOLD, 12));
-            b.setOnClickListener(v -> useItem(slot, WHOLE_PARTY));
+            b.setOnClickListener(tick(v -> useItem(slot, WHOLE_PARTY)));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
             lp.setMargins(4, 0, 4, 0);
             useBar.addView(b, lp);
@@ -1588,7 +1607,7 @@ final class FfxMenu extends FrameLayout {
             TextView b = text(NAMES[i], 18, TEXT, true);
             b.setGravity(Gravity.CENTER);
             b.setBackground(panel(CMD_TOP, CMD_BOTTOM, GOLD, 12));
-            b.setOnClickListener(v -> useItem(slot, who));
+            b.setOnClickListener(tick(v -> useItem(slot, who)));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
             lp.setMargins(4, 0, 4, 0);
             useBar.addView(b, lp);
@@ -1629,11 +1648,13 @@ final class FfxMenu extends FrameLayout {
         final String item = itemName(id), name = who == WHOLE_PARTY ? "the whole party" : NAMES[who];
         final int before = read(INV_COUNTS + slot, 1)[0] & 0xFF;
         help.setText("Using " + item + " on " + name + "...");
+        final int[] itemSound = new int[1];  // the game's item or buzzer sound (the game's own menu, when driven, plays its own)
         host.presses().execute(() -> {
             String result;
             try {
                 // the game's own item routines, no menu; the game's Item menu only for an item that goes to everyone
                 final int direct = useItemDirect(id, who, slot, before);
+                itemSound[0] = direct == USED ? SOUND_ITEM : direct == NOT_ON_THEM || direct == FAILED ? SOUND_ERROR : 0;
                 if (direct == USED) result = "Used " + item + " on " + name + ".";
                 else if (direct == NOT_ON_THEM) result = item + " can not be used on " + name + " now.";
                 else if (direct == FAILED) result = item + " was not used.";
@@ -1654,6 +1675,7 @@ final class FfxMenu extends FrameLayout {
             final String text = result;
             post(() -> {
                 busy = false;
+                if (itemSound[0] != 0) gameSound(itemSound[0]);
                 help.setText(text);
                 refreshItems();
                 rebuildUseBar();
