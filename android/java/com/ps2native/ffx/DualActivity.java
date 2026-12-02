@@ -55,6 +55,8 @@ public class DualActivity extends SDLActivity {
     static native void nativeRouteMenu(boolean on);
     static native boolean nativeDumpRam(String path);
     static native int nativeFind(byte[] pattern, int from, int to);
+    static native int nativeGuestCall(int address, int a0, int a1, int a2, int a3);
+    static native long nativeGuestResult(int id);
     static native void nativePoke(int addr, int size, int value);
     static native void nativeSecondCrop(boolean on, float x, float y, float w, float h, float top, float height);
 
@@ -198,6 +200,15 @@ public class DualActivity extends SDLActivity {
                         case "dump":
                             log.append(line).append(nativeDumpRam(new File(dir, p[1]).getPath()) ? ": written\n" : ": failed\n");
                             continue;
+                        case "call": {  // call <addr> [a0 [a1 [a2 [a3]]]]: runs a game routine at the next vertical blank, logs its v0
+                            int[] a = new int[4];
+                            for (int k = 0; k < 4 && k + 2 < p.length; ++k) a[k] = num(p[k + 2]);
+                            int id = nativeGuestCall(num(p[1]), a[0], a[1], a[2], a[3]);
+                            long result = -1;
+                            for (int t = 0; t < 100 && (result = nativeGuestResult(id)) < 0; ++t) Thread.sleep(20);
+                            log.append(line).append(result < 0 ? ": not run\n" : String.format(": v0 = 0x%08X\n", result));
+                            continue;
+                        }
                         default:
                             log.append(line).append(": unknown\n");
                             continue;

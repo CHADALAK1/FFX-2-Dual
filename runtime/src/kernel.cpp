@@ -21,6 +21,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <vector>
 
 namespace ps2::kernel {
@@ -112,7 +113,7 @@ bool g_in_handler = false;
 // The game routines the kernel is running to the end right now (run_guest), innermost last: what each is, where, and since when.
 // A routine that never returns is stuck there with the clock still running (issue #127), so the closing lines and the F9 report name
 // it. Written on entry and on return only, never per instruction.
-enum class Routine : std::uint8_t { kIntc = 1, kDmac, kAlarm, kSyscall };
+enum class Routine : std::uint8_t { kIntc = 1, kDmac, kAlarm, kSyscall, kHost };
 struct GuestCall {
     std::uint32_t address;
     Routine kind;
@@ -120,6 +121,16 @@ struct GuestCall {
     std::uint64_t cycles, frame;  // game time and refresh count at entry
 };
 std::vector<GuestCall> g_guest_calls;
+// Calls the host queued (run_host_calls): the address and four arguments, and each one's result by its number.
+struct HostCall {
+    std::uint32_t id, address, a0, a1, a2, a3;
+};
+constexpr unsigned kHostCallCause = 2;  // INTC 2: the start of the vertical blank
+std::mutex g_host_mutex;
+std::vector<HostCall> g_host_calls;
+std::map<std::uint32_t, std::uint32_t> g_host_results;
+std::atomic<std::uint32_t> g_host_next{1};
+void run_host_calls(Cpu &c);
 // The innermost one again, for the window thread (the F9 report written when the emulation does not answer): kind << 24 | number
 // (0 = none), address, refresh count at entry. Relaxed: a hint read while the emulation runs.
 std::atomic<std::uint32_t> g_live_routine{0}, g_live_address{0};
@@ -235,6 +246,7 @@ std::string routine_words(Routine kind, std::uint32_t number) {
     case Routine::kIntc: std::snprintf(b, sizeof b, "INTC %u (%s) handler", number, irq_name(false, number)); break;
     case Routine::kDmac: std::snprintf(b, sizeof b, "DMAC %u (%s) handler", number, irq_name(true, number)); break;
     case Routine::kAlarm: std::snprintf(b, sizeof b, "alarm %u callback", number); break;
+    case Routine::kHost: std::snprintf(b, sizeof b, "host call %u", number); break;
     default: std::snprintf(b, sizeof b, "system call 0x%02X (set by the game)", number); break;
     }
     return b;
@@ -308,6 +320,24 @@ void run_intc(Cpu &c, unsigned cause) {
         if (h.cause != cause) continue;
         const std::int32_t result = static_cast<std::int32_t>(run_guest(c, Routine::kIntc, cause, h.address, cause, h.arg, 0, h.gp));
         if (result < 0) break;
+    }
+    if (cause == kHostCallCause) run_host_calls(c);
+}
+
+// Game routines the host asked for (ps2::queue_guest_call, a dual-screen menu doing what the game's own menu would), run once a frame
+// at the start of the vertical blank, after the game's own handlers, the way an interrupt handler runs: on the emulation thread,
+// between two instructions of the game, with the game's registers saved and put back. The game's own gp, which its routines use to
+// reach their globals, is the interrupted code's.
+void run_host_calls(Cpu &c) {
+    std::vector<HostCall> calls;
+    {
+        std::lock_guard<std::mutex> lock(g_host_mutex);
+        calls.swap(g_host_calls);
+    }
+    for (const HostCall &h : calls) {
+        const std::uint32_t result = run_guest(c, Routine::kHost, h.id, h.address, h.a0, h.a1, h.a2, c.r[28].w[0], h.a3);
+        std::lock_guard<std::mutex> lock(g_host_mutex);
+        g_host_results[h.id] = result;
     }
 }
 
@@ -1510,6 +1540,22 @@ const char *syscall_name(std::uint32_t n) {
 }
 
 namespace ps2 {
+
+std::uint32_t queue_guest_call(std::uint32_t address, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3) {
+    const std::uint32_t id = kernel::g_host_next.fetch_add(1);
+    std::lock_guard<std::mutex> lock(kernel::g_host_mutex);
+    kernel::g_host_calls.push_back({id, address, a0, a1, a2, a3});
+    return id;
+}
+
+bool guest_call_result(std::uint32_t id, std::uint32_t &result) {
+    std::lock_guard<std::mutex> lock(kernel::g_host_mutex);
+    auto it = kernel::g_host_results.find(id);
+    if (it == kernel::g_host_results.end()) return false;
+    result = it->second;
+    kernel::g_host_results.erase(it);
+    return true;
+}
 
 void syscall(Cpu &c, std::uint32_t pc) {
     ++hw::g_slow_seq;  // a system call is something a waiting loop is not skipped over (hw.cpp, spin_watch)

@@ -152,6 +152,10 @@ void set_second_route(bool (*route)());
 // Show a part of the picture (x, y, w, h in parts of it) on the second screen as well, at the top of a band of it (top, height in
 // parts of its height); on = false stops it.
 void set_second_crop(bool on, float x, float y, float w, float h, float top, float height);
+// A game routine to run (on the emulation thread, once a frame, the way an interrupt handler runs; kernel.cpp): its number, for
+// guest_call_result, which gives its return value (v0) once it has run.
+std::uint32_t queue_guest_call(std::uint32_t address, std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3);
+bool guest_call_result(std::uint32_t id, std::uint32_t &result);
 bool present_frame();
 void init_graphics();
 void start_render_thread();

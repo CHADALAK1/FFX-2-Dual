@@ -80,6 +80,115 @@ final class SphereActions {
         return out;
     }
 
+    // ---------------------------------------------------------------------------------------------------- without the game's menu
+    //
+    // What the game's grid does, found by watching its writes (ANDROID_PLAN.md), done straight to the save data, with the game's own
+    // routines for the rest, called between frames (DualActivity.nativeGuestCall, kernel.cpp run_host_calls):
+    //  - activating: the node's character bit (an opened lock becomes an empty node instead), one sphere fewer, the sphere's bit in the
+    //    used-items table; then the game recalculates the character (RECALCULATE), which adds up every node they have activated:
+    //    stats, HP, MP and the abilities they know
+    //  - moving: the cheapest way there, each link a quarter S.LV when the character has been along it before (their bit in the
+    //    link's byte from LINKS) and a whole one when not, rounded up; the game's own routine takes the S.LV (SPEND); then the new
+    //    position and the links along the way marked as theirs
+
+    static final int RECALCULATE = 0x001BD9C8, SPEND = 0x001BD8E0;  // (character) and (character, S.LV)
+    static final int LINKS = 0x318ECC, USED_ITEMS = 0x31A4CC, CHARACTERS = 0x31B8AC, CHARACTER_SIZE = 0x94, SLV = 0x3B;
+
+    /** Runs a game routine at the next frame and waits for it: its v0, or -1 when it did not run in time. */
+    static long guestCall(int address, int a0, int a1) throws InterruptedException {
+        final int id = DualActivity.nativeGuestCall(address, a0, a1, 0, 0);
+        for (int t = 0; t < 100; ++t) {
+            long r = DualActivity.nativeGuestResult(id);
+            if (r >= 0) return r;
+            Thread.sleep(20);
+        }
+        return -1;
+    }
+
+    /** The inventory slot holding item `id`, or -1. */
+    static int itemSlot(int id) {
+        byte[] ids = DualActivity.nativePeekBytes(FfxMenu.INV_IDS, FfxMenu.INV_SLOTS * 2);
+        for (int i = 0; 2 * i + 1 < ids.length; ++i) if (((ids[2 * i] & 0xFF) | (ids[2 * i + 1] & 0xFF) << 8) == id) return i;
+        return -1;
+    }
+
+    /**
+     * Activates `node` for `who` with `sphere` without opening any menu. Returns null when done, a message when it can not be done,
+     * or "" when it should go through the game's grid instead (the last sphere of its kind: how the game takes an item out of the
+     * list is not known yet).
+     */
+    static String activateDirect(SphereGridView g, int who, int node, int sphere) throws InterruptedException {
+        final int bit = 1 << who, at = g.position(who), type = g.type(node);
+        if (!linked(g, at, node)) return "That node is not next to where they stand.";
+        if (sphereFor(type) != sphere) return "That sphere does not fit that node.";
+        if (!isLock(type) && (g.activatedBits(node) & bit) != 0) return "Already activated.";
+        final int slot = itemSlot(sphere), count = slot < 0 ? 0 : DualActivity.peek1(FfxMenu.INV_COUNTS + slot, 1);
+        if (count <= 0) return "None of that sphere left.";
+        if (count == 1) return "";
+        final int flags = SphereGridView.NODES + 2 * node;
+        if (isLock(type)) DualActivity.nativePoke(flags, 1, 1);  // an opened lock is an empty node
+        else DualActivity.nativePoke(flags + 1, 1, DualActivity.peek1(flags + 1, 1) | bit);
+        DualActivity.nativePoke(FfxMenu.INV_COUNTS + slot, 1, count - 1);
+        final int used = USED_ITEMS + ((sphere & 0xFF) >> 3);
+        DualActivity.nativePoke(used, 1, DualActivity.peek1(used, 1) | 1 << (sphere & 7));
+        if (guestCall(RECALCULATE, who, 0) < 0) return "Activated, but the game did not recalculate yet.";
+        return null;
+    }
+
+    /** The cheapest way and its cost in S.LV (the game's rule, see above), or null when there is no way (locks block it). */
+    static int[] cheapestPath(SphereGridView g, int who, int from, int to, int[] costOut) {
+        final int n = g.nodeCount(), bit = 1 << who;
+        byte[] travelled = DualActivity.nativePeekBytes(LINKS, g.linkCount());
+        int[] dist = new int[n], prev = new int[n];
+        Arrays.fill(dist, Integer.MAX_VALUE);
+        Arrays.fill(prev, -1);
+        boolean[] done = new boolean[n];
+        dist[from] = 0;
+        for (;;) {
+            int u = -1;
+            for (int i = 0; i < n; ++i) if (!done[i] && dist[i] != Integer.MAX_VALUE && (u < 0 || dist[i] < dist[u])) u = i;
+            if (u < 0 || u == to) break;
+            done[u] = true;
+            for (int l = 0; l < g.linkCount(); ++l) {
+                int v = g.linkA(l) == u ? g.linkB(l) : g.linkB(l) == u ? g.linkA(l) : -1;
+                if (v < 0 || done[v] || isLock(g.type(v))) continue;
+                int w = l < travelled.length && (travelled[l] & bit) != 0 ? 1 : 4;
+                if (dist[u] + w < dist[v]) {
+                    dist[v] = dist[u] + w;
+                    prev[v] = u;
+                }
+            }
+        }
+        if (dist[to] == Integer.MAX_VALUE) return null;
+        int len = 0;
+        for (int at = to; at != -1; at = prev[at]) ++len;
+        int[] way = new int[len];
+        for (int at = to, k = len - 1; at != -1; at = prev[at], --k) way[k] = at;
+        costOut[0] = (dist[to] + 3) / 4;
+        return way;
+    }
+
+    /** Moves `who` to `node` without opening any menu. Returns null when done, otherwise a message. */
+    static String moveDirect(SphereGridView g, int who, int node) throws InterruptedException {
+        final int at = g.position(who), bit = 1 << who;
+        if (node == at) return "Already there.";
+        int[] cost = new int[1];
+        int[] way = cheapestPath(g, who, at, node, cost);
+        if (way == null) return "There is no way there (locks are in the way).";
+        final int slv = DualActivity.peek1(CHARACTERS + CHARACTER_SIZE * who + SLV, 1);
+        if (cost[0] > slv) return "Not enough S.LV (" + cost[0] + " needed, " + slv + " left).";
+        if (cost[0] > 0 && guestCall(SPEND, who, cost[0]) != 0) return "The game did not take the S.LV.";
+        DualActivity.nativePoke(SphereGridView.POSITIONS + 2 * who, 2, node);
+        for (int k = 1; k < way.length; ++k) {
+            for (int l = 0; l < g.linkCount(); ++l) {
+                if (!((g.linkA(l) == way[k - 1] && g.linkB(l) == way[k]) || (g.linkA(l) == way[k] && g.linkB(l) == way[k - 1]))) continue;
+                DualActivity.nativePoke(LINKS + l, 1, DualActivity.peek1(LINKS + l, 1) | bit);
+                break;
+            }
+        }
+        return null;
+    }
+
     // ---------------------------------------------------------------------------------------------------- the two actions
 
     /** Activates `node` for character `who` with sphere `sphere` (the node is next to where they stand). Returns what happened. */

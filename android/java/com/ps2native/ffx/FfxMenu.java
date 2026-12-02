@@ -755,11 +755,9 @@ final class FfxMenu extends FrameLayout {
             }
         }
         if (node != at && !SphereActions.isLock(t)) {
-            int[] way = SphereActions.path(sphereGrid, at, node);
-            if (way != null) {
-                int cost = 0;
-                for (int k = 1; k < way.length; ++k) if ((sphereGrid.activatedBits(way[k]) & bit) == 0) ++cost;
-                sphereMove.setText("Move here (" + cost + " S.LV)");
+            int[] cost = new int[1];
+            if (SphereActions.cheapestPath(sphereGrid, who, at, node, cost) != null) {
+                sphereMove.setText("Move here (" + cost[0] + " S.LV)");
                 sphereMove.setVisibility(View.VISIBLE);
             }
         }
@@ -779,7 +777,9 @@ final class FfxMenu extends FrameLayout {
         host.presses().execute(() -> {
             String result;
             try {
-                String failed = activate ? SphereActions.activate(sphereGrid, who, node, sphere, sphereName) : SphereActions.move(sphereGrid, who, node);
+                // straight to the save data and the game's own routines, no menu; the game's grid only for a sphere's last one
+                String failed = activate ? SphereActions.activateDirect(sphereGrid, who, node, sphere) : SphereActions.moveDirect(sphereGrid, who, node);
+                if (activate && "".equals(failed)) failed = SphereActions.activate(sphereGrid, who, node, sphere, sphereName);
                 result = failed != null ? failed : activate ? (SphereActions.isLock(t) ? nodeName + " opened." : name + " activated " + nodeName + ".") : name + " moved.";
             } catch (InterruptedException e) {
                 result = "";

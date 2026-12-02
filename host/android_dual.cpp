@@ -151,6 +151,18 @@ JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeSecondCrop(JNIE
     ps2::set_second_crop(on == JNI_TRUE, x, y, w, h, top, height);
 }
 
+// A game routine to run with four arguments (on the emulation thread at the next vertical blank, kernel.cpp): its number.
+JNIEXPORT jint JNICALL Java_com_ps2native_ffx_DualActivity_nativeGuestCall(JNIEnv *, jclass, jint address, jint a0, jint a1, jint a2, jint a3) {
+    return static_cast<jint>(ps2::queue_guest_call(static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(a0), static_cast<std::uint32_t>(a1),
+                                                   static_cast<std::uint32_t>(a2), static_cast<std::uint32_t>(a3)));
+}
+
+// Its return value (v0) once it has run, or -1 while it has not (the value itself as an unsigned 32-bit number).
+JNIEXPORT jlong JNICALL Java_com_ps2native_ffx_DualActivity_nativeGuestResult(JNIEnv *, jclass, jint id) {
+    std::uint32_t result = 0;
+    return ps2::guest_call_result(static_cast<std::uint32_t>(id), result) ? static_cast<jlong>(result) : -1;
+}
+
 // Off: the game's menu stays on the main screen even when the rule says it is open.
 JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeRouteMenu(JNIEnv *, jclass, jboolean on) { g_route_enabled.store(on == JNI_TRUE); }
 
