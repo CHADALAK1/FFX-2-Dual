@@ -92,6 +92,9 @@ final class SphereActions {
     //    position and the links along the way marked as theirs
 
     static final int RECALCULATE = 0x001BD9C8, SPEND = 0x001BD8E0;  // (character) and (character, S.LV)
+    // the game's own inventory change (item, count change): takes one with -1, sets the item's bit in the used-items table, and is
+    // what the Item screen uses, so a last one goes out of the list the game's way
+    static final int ITEM_CHANGE = 0x001BEC38;
     static final int LINKS = 0x318ECC, USED_ITEMS = 0x31A4CC, CHARACTERS = 0x31B8AC, CHARACTER_SIZE = 0x94, SLV = 0x3B;
 
     /** Runs a game routine at the next frame and waits for it: its v0, or -1 when it did not run in time. */
@@ -113,9 +116,7 @@ final class SphereActions {
     }
 
     /**
-     * Activates `node` for `who` with `sphere` without opening any menu. Returns null when done, a message when it can not be done,
-     * or "" when it should go through the game's grid instead (the last sphere of its kind: how the game takes an item out of the
-     * list is not known yet).
+     * Activates `node` for `who` with `sphere` without opening any menu. Returns null when done, a message when it can not be done.
      */
     static String activateDirect(SphereGridView g, int who, int node, int sphere) throws InterruptedException {
         final int bit = 1 << who, at = g.position(who), type = g.type(node);
@@ -124,13 +125,10 @@ final class SphereActions {
         if (!isLock(type) && (g.activatedBits(node) & bit) != 0) return "Already activated.";
         final int slot = itemSlot(sphere), count = slot < 0 ? 0 : DualActivity.peek1(FfxMenu.INV_COUNTS + slot, 1);
         if (count <= 0) return "None of that sphere left.";
-        if (count == 1) return "";
         final int flags = SphereGridView.NODES + 2 * node;
         if (isLock(type)) DualActivity.nativePoke(flags, 1, 1);  // an opened lock is an empty node
         else DualActivity.nativePoke(flags + 1, 1, DualActivity.peek1(flags + 1, 1) | bit);
-        DualActivity.nativePoke(FfxMenu.INV_COUNTS + slot, 1, count - 1);
-        final int used = USED_ITEMS + ((sphere & 0xFF) >> 3);
-        DualActivity.nativePoke(used, 1, DualActivity.peek1(used, 1) | 1 << (sphere & 7));
+        if (guestCall(ITEM_CHANGE, sphere, -1) < 0) return "Activated, but the sphere was not taken yet.";
         if (guestCall(RECALCULATE, who, 0) < 0) return "Activated, but the game did not recalculate yet.";
         return null;
     }

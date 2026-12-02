@@ -57,6 +57,19 @@ void watch_hit(std::uint32_t a, std::uint32_t v, const char *via) {
         for (int i = 16; i < 24; ++i) std::fprintf(stderr, " %08X", g_cpu.r[i].w[0]);
         std::fprintf(stderr, " sp %08X\n", g_cpu.r[29].w[0]);
     }
+    // PS2_WATCH_STACK=1: the words on the guest stack (sp up to 1 KB) that look like return addresses into the program, nearest first:
+    // the callers above the one that wrote, since the generated code keeps no frames of its own.
+    static const bool stack = std::getenv("PS2_WATCH_STACK") != nullptr;
+    if (stack) {
+        const std::uint32_t sp = g_cpu.r[29].w[0] & (kRamSize - 1);
+        std::fprintf(stderr, "[watch]   stack");
+        for (std::uint32_t o = 0; o < 1024 && sp + o + 4 <= kRamSize; o += 4) {
+            std::uint32_t w = 0;
+            std::memcpy(&w, g_ram + sp + o, 4);
+            if (w >= 0x00100000u && w < 0x00400000u && (w & 3u) == 0) std::fprintf(stderr, " +%03X:%08X", o, w);
+        }
+        std::fprintf(stderr, "\n");
+    }
 }
 
 // The stores that are not a plain write to main memory (memory.hpp). While the watch is on, every store takes st*_watched: the

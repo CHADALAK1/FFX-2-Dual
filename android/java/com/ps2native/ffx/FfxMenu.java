@@ -1289,7 +1289,12 @@ final class FfxMenu extends FrameLayout {
         host.presses().execute(() -> {
             String result;
             try {
-                if (driveItemMenu(slot, who, before)) result = "Used " + item + " on " + name + ".";
+                // the game's own item routines, no menu; the game's Item menu only for an item that goes to everyone
+                final int direct = useItemDirect(id, who, slot, before);
+                if (direct == USED) result = "Used " + item + " on " + name + ".";
+                else if (direct == NOT_ON_THEM) result = item + " can not be used on " + name + " now.";
+                else if (direct == FAILED) result = item + " was not used.";
+                else if (driveItemMenu(slot, who, before)) result = "Used " + item + " on " + name + ".";
                 else if (!opened) result = "Items can not be used right now.";
                 else result = item + " can not be used on " + name + " here.";
             } catch (InterruptedException e) {
@@ -1310,6 +1315,37 @@ final class FfxMenu extends FrameLayout {
                 rebuildUseBar();
             });
         });
+    }
+
+    // Using an item without the game's menu: what the Item screen does when an item is picked and a character confirmed (found by
+    // watching its writes; ANDROID_PLAN.md), with the game's own routines, run between frames (SphereActions.guestCall):
+    //  - MENU_PARTY_SETUP(0) makes the menu's party list (0x67F860, its counts), as the game does when its menu opens
+    //  - ITEM_SELECT(item) sets up the screen's item globals: the item, its effect mode, its target type (ITEM_TARGET_TYPE: 0 and 2 the
+    //    HP and status part, 1 and 2 the second part, 3 everyone) and which party members it can go to now (ITEM_TARGETS, one bit per
+    //    member in the order PARTY_COUNT/PARTY_MEMBER give)
+    //  - then ITEM_APPLY (character) and/or ITEM_APPLY_2 (character), as the target type says
+    //  - then SphereActions.ITEM_CHANGE(item, -1) takes it (and marks it used)
+    static final int ITEM_SELECT = 0x0024AD98, ITEM_APPLY = 0x0024A860, ITEM_APPLY_2 = 0x0024AB48, PARTY_COUNT = 0x0023FF10,
+            PARTY_MEMBER = 0x0023FDD0, ITEM_TARGETS = 0x0067FB28, ITEM_TARGET_TYPE = 0x0067FB2D, MENU_PARTY_SETUP = 0x002403F8;
+    static final int USED = 0, NOT_ON_THEM = 1, USE_MENU = 2, FAILED = 3;
+
+    private int useItemDirect(int id, int who, int slot, int before) throws InterruptedException {
+        if (inBattle) return USE_MENU;  // the menu path refuses it there, as the game does
+        // the menu's party list (who is in the party, in the menu's order) is only made when the game's menu opens: make it first
+        if (SphereActions.guestCall(MENU_PARTY_SETUP, 0, 0) < 0) return USE_MENU;
+        if (SphereActions.guestCall(ITEM_SELECT, id, 0) < 0) return USE_MENU;
+        final int type = DualActivity.peek1(ITEM_TARGET_TYPE, 1);
+        if (type > 2) return USE_MENU;
+        final long members = SphereActions.guestCall(PARTY_COUNT, 0, 0);
+        int index = -1;
+        for (int i = 0; i < members && i < 8 && index < 0; ++i) if (SphereActions.guestCall(PARTY_MEMBER, i, 0) == who) index = i;
+        if (index < 0) return USE_MENU;
+        if ((DualActivity.peek1(ITEM_TARGETS, 2) & (1 << index)) == 0) return NOT_ON_THEM;
+        if (type == 0 || type == 2) SphereActions.guestCall(ITEM_APPLY, who, 0);
+        if (type == 1 || type == 2) SphereActions.guestCall(ITEM_APPLY_2, who, 0);
+        SphereActions.guestCall(SphereActions.ITEM_CHANGE, id, -1);
+        final int after = u16(read(INV_IDS + slot * 2, 2), 0) == id ? read(INV_COUNTS + slot, 1)[0] & 0xFF : 0;
+        return after < before ? USED : FAILED;
     }
 
     private boolean driveItemMenu(int slot, int who, int before) throws InterruptedException {
