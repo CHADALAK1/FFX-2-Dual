@@ -539,6 +539,20 @@ void call(const std::uint8_t *packet) {
     }
     const Server &s = legacy ? *legacy : guest->second;
     ++g_ee_calls[s.sid];
+    // PS2_TRACE_RPC=1 (every guest server) or =<sid in hex>: each EE call with its first 48 bytes of data, and the frame
+    static const char *const trace_rpc = std::getenv("PS2_TRACE_RPC");
+    if (trace_rpc) {
+        const std::uint32_t want = std::strcmp(trace_rpc, "1") == 0 ? 0u : static_cast<std::uint32_t>(std::strtoul(trace_rpc, nullptr, 16));
+        if (!want || want == s.sid) {
+            std::fprintf(stderr, "[rpc] f%llu sid=0x%08X fn=%u size=%u:", static_cast<unsigned long long>(ps2::frames_run()), s.sid,
+                         c.rpc_number, c.send_size);
+            if (s.buf) {
+                const std::uint8_t *d = legacy ? g_ram + (g_data_addr & (kRamSize - 1)) : iop::ram_ptr(s.buf);
+                for (std::uint32_t k = 0; k < std::min<std::uint32_t>(c.send_size, 48u); ++k) std::fprintf(stderr, " %02X", d[k]);
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
     Request request{c, c.send_size, {}};
     if (s.buf && legacy) {
         const std::uint32_t size = (c.send_size + 15u) & ~15u;

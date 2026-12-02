@@ -865,7 +865,25 @@ final class FfxMenu extends FrameLayout {
     }
 
     /** A node on the map was tapped: what it holds and who has activated it, on the help line; Activate and Move here when they apply. */
+    // the game's own sounds (FFX US): 0x24FF80(0, sound, 0x3F, 0x7F) is the menus' "play a sound" routine; it queues command 0x29 for
+    // the sound driver on the IOP (sent each frame through RPC server 0x1000, function 0). Found with PS2_TRACE_RPC and a write watch
+    // on the queue at 0x680600. 1 is the cursor tick (every move and X in the menus and the Sphere Grid), 4 cancel, 0x50 a node
+    // activated in the Sphere Grid, 0x51 a step when moving there. They play with the game's menu closed too (key-ons seen).
+    static final int SOUND_PLAY = 0x0024FF80, SOUND_SELECT = 1, SOUND_ACTIVATE = 0x50, SOUND_MOVE = 0x51;
+
+    static void gameSound(int id) {
+        DualActivity.nativeGuestCall(SOUND_PLAY, 0, id, 0x3F, 0x7F);
+    }
+
+    /** The game's step sound once per node along a move (the map's slide takes about MOVE_MS), at most eight. */
+    private void moveSounds(int steps) {
+        steps = Math.max(1, Math.min(8, steps));
+        final int every = Math.max(90, 800 / steps);
+        for (int k = 0; k < steps; ++k) postDelayed(() -> gameSound(SOUND_MOVE), (long) k * every);
+    }
+
     private void nodePicked(int node) {
+        if (node >= 0) gameSound(SOUND_SELECT);
         updateSphereButtons(node);
         if (node < 0) {
             help.setText("Drag to move, pinch or double tap to zoom, tap a node to see it.");
@@ -931,6 +949,13 @@ final class FfxMenu extends FrameLayout {
         sphereActivate.setVisibility(View.GONE);
         sphereMove.setVisibility(View.GONE);
         sphereOther.setVisibility(View.GONE);
+        final int[] stepsOut = new int[1];
+        if (!activate) {
+            int[] cost = new int[1];
+            int[] way = SphereActions.cheapestPath(sphereGrid, who, sphereGrid.position(who), node, cost);
+            stepsOut[0] = way == null ? 1 : way.length - 1;
+        }
+        final boolean[] done = new boolean[1];
         host.presses().execute(() -> {
             String result;
             try {
@@ -938,12 +963,17 @@ final class FfxMenu extends FrameLayout {
                 String failed = activate ? SphereActions.activateDirect(sphereGrid, who, node, sphere) : SphereActions.moveDirect(sphereGrid, who, node);
                 if (activate && "".equals(failed)) failed = SphereActions.activate(sphereGrid, who, node, sphere, sphereName);
                 result = failed != null ? failed : activate ? (SphereActions.isLock(t) ? nodeName + " opened." : name + " activated " + nodeName + ".") : name + " moved.";
+                done[0] = failed == null;
             } catch (InterruptedException e) {
                 result = "";
             }
             final String text = result;
             post(() -> {
                 busy = false;
+                if (done[0]) {
+                    if (activate) gameSound(SOUND_ACTIVATE);
+                    else moveSounds(stepsOut[0]);
+                }
                 sphereGrid.refreshLive();
                 if (!activate) sphereGrid.glideTo(sphereGrid.position(who));
                 help.setText(text);
@@ -1038,10 +1068,12 @@ final class FfxMenu extends FrameLayout {
         sphereActivate.setVisibility(View.GONE);
         sphereMove.setVisibility(View.GONE);
         sphereOther.setVisibility(View.GONE);
+        final boolean[] special = new boolean[1];
         host.presses().execute(() -> {
             String result;
             try {
                 String failed = SphereActions.useSpecial(sphereGrid, who, node, sphere, party);
+                special[0] = failed == null;
                 if (failed != null) result = failed;
                 else if (sphere >= SphereActions.RETURN) result = name + " moved.";
                 else if (sphere == SphereActions.CLEAR) result = nodeName + " cleared.";
@@ -1053,6 +1085,10 @@ final class FfxMenu extends FrameLayout {
             final String text = result;
             post(() -> {
                 busy = false;
+                if (special[0]) {
+                    if (sphere >= SphereActions.RETURN) gameSound(SOUND_MOVE);
+                    else gameSound(SOUND_ACTIVATE);
+                }
                 sphereGrid.refreshLive();
                 if (sphere >= SphereActions.RETURN) sphereGrid.glideTo(sphereGrid.position(who));
                 help.setText(text);

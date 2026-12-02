@@ -338,6 +338,8 @@ void run_host_calls(Cpu &c) {
         const std::uint32_t result = run_guest(c, Routine::kHost, h.id, h.address, h.a0, h.a1, h.a2, c.r[28].w[0], h.a3);
         std::lock_guard<std::mutex> lock(g_host_mutex);
         g_host_results[h.id] = result;
+        // calls whose result nobody asks for (the live menu's sounds) would pile up: keep the newest 256 (ids only grow)
+        while (g_host_results.size() > 256) g_host_results.erase(g_host_results.begin());
     }
 }
 
