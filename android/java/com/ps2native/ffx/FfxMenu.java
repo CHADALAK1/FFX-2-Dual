@@ -63,6 +63,10 @@ final class FfxMenu extends FrameLayout {
     static final int LIST_OPEN = 0x3218C0, LIST_FIRST = 0x3218DC, LIST_CURSOR = 0x3218DE;
     // 1 while a target is being chosen (after Attack or after a list entry; also for a moment as the action starts), else 0
     static final int TARGETING = 0x3217BC;
+    // on the field: 2 on the field and in its menus, 0 in a battle (every RAM dump so far, about 110: Besaid, the S.S. Winno and
+    // Kilika; commands, lists, targets and actions in battle; the field, the menu and right after a battle). The targeting flag
+    // stays 1 after a battle that ended while targeting, so this is what ends the panel.
+    static final int ON_FIELD = 0x310774;
     // the front line's HP and MP as the battle shows them (found in a battle in Kilika Woods, with each character's HP set apart):
     // three slots 0x90 apart from BATTLE_HP, in the order the game lists them; +0 HP, +0x18 MP. Who is in each slot: u16 character
     // numbers from BATTLE_WHO. Max HP and MP come from the character blocks.
@@ -117,6 +121,7 @@ final class FfxMenu extends FrameLayout {
     private long targetHintUntil;         // a command or entry was just picked: a target choice probably follows
     private float cropW, cropH;           // where the crop is drawn on this screen
     private int lastPromptTick = -1;  // when a battle command prompt was last seen
+    private int fieldTicks;           // how many refreshes in a row the field mark was seen
     private final BattleRow[] battleCards = new BattleRow[BATTLE_SLOTS];
 
     FfxMenu(Context context, Host host) {
@@ -1125,6 +1130,11 @@ final class FfxMenu extends FrameLayout {
         // meanwhile. The list flag is 0 after a battle, so it never starts one by itself.
         else if (prompt == 0 && lastPromptTick >= 0 && (DualActivity.peek1(LIST_OPEN, 1) != 0 || DualActivity.peek1(TARGETING, 1) == 1))
             lastPromptTick = ticks;
+        // back on the field (half a second of it, in case it blinks during a change of scene): the targeting flag can stay 1 after
+        // a battle, so the field's own mark ends the panel
+        if (DualActivity.peek1(ON_FIELD, 1) != 0) {
+            if (++fieldTicks >= 5) lastPromptTick = -1;
+        } else fieldTicks = 0;
         final boolean battle = lastPromptTick >= 0 && ticks - lastPromptTick < 150 && DualActivity.peek1(MENU_OPEN, 1) == 0;
         if (!battle) lastPromptTick = -1;
         if (battle != inBattle) {
