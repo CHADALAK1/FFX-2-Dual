@@ -63,6 +63,10 @@ final class FfxMenu extends FrameLayout {
     static final int LIST_OPEN = 0x3218C0, LIST_FIRST = 0x3218DC, LIST_CURSOR = 0x3218DE;
     // 1 while a target is being chosen (after Attack or after a list entry; also for a moment as the action starts), else 0
     static final int TARGETING = 0x3217BC;
+    // the front line's HP and MP as the battle shows them (found in a battle in Kilika Woods, with each character's HP set apart):
+    // three slots 0x90 apart from BATTLE_HP, in the order the game lists them; +0 HP, +0x18 MP. Who is in each slot: u16 character
+    // numbers from BATTLE_WHO. Max HP and MP come from the character blocks.
+    static final int BATTLE_WHO = 0x6763A8, BATTLE_HP = 0x6763BC, BATTLE_SLOT = 0x90, BATTLE_MP = 0x18, BATTLE_SLOTS = 3;
     // where the game draws them, in parts of its picture: the list window (two columns, three rows) and the help line
     static final float[] LIST_WINDOW = {0.0f, 0.80f, 0.73f, 0.18f}, HELP_LINE = {0.0f, 0.0f, 1.0f, 0.095f};
     static final float LIST_ROW0 = 0.841f, LIST_ROW_STEP = 0.048f, LIST_COLUMN_SPLIT = 0.40f;
@@ -74,7 +78,7 @@ final class FfxMenu extends FrameLayout {
     static final int INK = Color.rgb(9, 16, 36), PANEL_TOP = Color.rgb(34, 58, 112), PANEL_BOTTOM = Color.rgb(18, 30, 66),
             RIM = Color.rgb(120, 150, 215), TEXT = Color.rgb(238, 242, 252), DIM = Color.rgb(160, 174, 210), GOLD = Color.rgb(240, 200, 96),
             HP_COL = Color.rgb(110, 214, 140), MP_COL = Color.rgb(110, 160, 245), OD_COL = Color.rgb(240, 150, 70), CMD_TOP = Color.rgb(78, 70, 150),
-            CMD_BOTTOM = Color.rgb(44, 36, 100);
+            CMD_BOTTOM = Color.rgb(44, 36, 100), KO_COL = Color.rgb(230, 100, 100);
 
     interface Host {
         ExecutorService presses();       // where button presses for the game run, one after another
@@ -113,6 +117,7 @@ final class FfxMenu extends FrameLayout {
     private long targetHintUntil;         // a command or entry was just picked: a target choice probably follows
     private float cropW, cropH;           // where the crop is drawn on this screen
     private int lastPromptTick = -1;  // when a battle command prompt was last seen
+    private final BattleRow[] battleCards = new BattleRow[BATTLE_SLOTS];
 
     FfxMenu(Context context, Host host) {
         super(context);
@@ -285,6 +290,13 @@ final class FfxMenu extends FrameLayout {
         battleContent.setOrientation(LinearLayout.VERTICAL);
         battleContent.setBackgroundColor(INK);
         battlePage.addView(battleContent, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        // the front line: name, HP and MP, as on the main screen
+        for (int i = 0; i < BATTLE_SLOTS; ++i) {
+            battleCards[i] = new BattleRow(context);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            blp.setMargins(0, i == 0 ? 6 : 3, 0, 0);
+            battleContent.addView(battleCards[i], blp);
+        }
         battleTitle = text("", 26, GOLD, true);
         battleTitle.setPadding(8, 8, 0, 8);
         battleContent.addView(battleTitle);
@@ -442,6 +454,35 @@ final class FfxMenu extends FrameLayout {
             right.addView(mp);
             right.addView(mpBar, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 10));
             addView(right, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+        }
+    }
+
+    /** One line of the battle panel's front line: name, then HP and MP each over a bar (red name: KO, gold: this character's turn). */
+    final class BattleRow extends LinearLayout {
+        final TextView name, hp, mp;
+        final Bar hpBar, mpBar;
+
+        BattleRow(Context c) {
+            super(c);
+            setOrientation(HORIZONTAL);
+            setGravity(Gravity.CENTER_VERTICAL);
+            setPadding(20, 4, 20, 8);
+            setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 12));
+            name = text("", 20, TEXT, true);
+            addView(name, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
+            hp = text("", 16, TEXT, false);
+            hpBar = new Bar(c, HP_COL);
+            mp = text("", 16, TEXT, false);
+            mpBar = new Bar(c, MP_COL);
+            for (int k = 0; k < 2; ++k) {
+                LinearLayout col = new LinearLayout(c);
+                col.setOrientation(VERTICAL);
+                col.addView(k == 0 ? hp : mp);
+                col.addView(k == 0 ? hpBar : mpBar, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 8));
+                LayoutParams lp = new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, k == 0 ? 1.2f : 1f);
+                lp.setMargins(k == 0 ? 0 : 18, 0, 0, 0);
+                addView(col, lp);
+            }
         }
     }
 
@@ -797,6 +838,33 @@ final class FfxMenu extends FrameLayout {
         }
     }
 
+    /** The front line's HP and MP from the battle's own copies; the active character's name in gold. */
+    private void refreshBattleParty(byte[] chars) {
+        final byte[] who = read(BATTLE_WHO, 2 * BATTLE_SLOTS);
+        final byte[] vals = read(BATTLE_HP, BATTLE_SLOT * BATTLE_SLOTS);
+        final int turn = DualActivity.peek1(BATTLE_TURN, 1);
+        boolean[] seen = new boolean[NAMES.length];
+        for (int i = 0; i < BATTLE_SLOTS; ++i) {
+            final BattleRow c = battleCards[i];
+            final int ch = who.length >= 2 * (i + 1) ? u16(who, 2 * i) : -1;
+            // an empty slot repeats a character or holds no character number (fewer than three in the party)
+            if (ch < 0 || ch >= NAMES.length || seen[ch] || vals.length < BATTLE_SLOT * (i + 1)) {
+                c.setVisibility(View.GONE);
+                continue;
+            }
+            seen[ch] = true;
+            c.setVisibility(View.VISIBLE);
+            final int o = ch * CHAR_SIZE, v = i * BATTLE_SLOT;
+            final int hp = u32(vals, v), mp = u32(vals, v + BATTLE_MP), hpMax = u32(chars, o + HP_MAX), mpMax = u32(chars, o + MP_MAX);
+            c.name.setText(NAMES[ch]);
+            c.name.setTextColor(hp == 0 ? KO_COL : ch == turn ? GOLD : TEXT);
+            c.hp.setText("HP " + hp + "/" + hpMax);
+            c.mp.setText("MP " + mp + "/" + mpMax);
+            c.hpBar.set(hpMax > 0 ? Math.min(1f, hp / (float) hpMax) : 0);
+            c.mpBar.set(mpMax > 0 ? Math.min(1f, mp / (float) mpMax) : 0);
+        }
+    }
+
     /** Moves the game's battle command cursor to `index` and confirms; what follows (a list, a target) is on the main screen. */
     private void chooseBattleCommand(final int index) {
         targetHintUntil = System.currentTimeMillis() + 8000;
@@ -1066,6 +1134,7 @@ final class FfxMenu extends FrameLayout {
         if (battle) refreshBattle(listAt);
         // the party: all seven blocks in one read
         byte[] chars = read(CHAR_BASE, CHAR_SIZE * NAMES.length);
+        if (battle) refreshBattleParty(chars);
         for (int i = 0; i < NAMES.length; ++i) {
             int o = i * CHAR_SIZE;
             boolean joined = (chars[o + JOINED] & 0xFF) == 0x11;
