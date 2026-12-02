@@ -187,6 +187,92 @@ final class SphereActions {
         return null;
     }
 
+    // ---------------------------------------------------------------------------------------------------- special spheres
+    //
+    // Where each one reaches, found by using them in the game's grid (ANDROID_PLAN.md):
+    //  - Attribute, Special, Skill, Wht Magic, Blk Magic: anywhere, a node of their kind an ally has activated and this one has not;
+    //    activates it like a Power Sphere would
+    //  - Master: anywhere, any node that is not empty, not a lock and not theirs yet
+    //  - HP, MP, Strength...: the empty node they stand on or a linked one; it becomes that sphere's best node (HP +300, MP +40, +4)
+    //  - Clear: a linked stat node (not an ability, not where they stand); it becomes empty and nobody has it any more
+    //  - Return: a node they activated; Friend: where a party member stands; Teleport: a node an ally activated; Warp: any node.
+    //    These only move them: no S.LV, no links marked.
+    // Every one takes the sphere with the game's inventory change (one fewer, its used bit).
+
+    static final int ATTRIBUTE = 0x204B, SPECIAL = 0x204C, SKILL = 0x204D, WHITE = 0x204E, BLACK = 0x204F, MASTER = 0x2050;
+    static final int HP_SPHERE = 0x2055, LUCK_SPHERE = 0x205E, CLEAR = 0x205F, RETURN = 0x2060, FRIEND = 0x2061, TELEPORT = 0x2062,
+            WARP = 0x2063;
+    /** What each fill sphere (HP to Luck, in item order) makes of an empty node. */
+    private static final int[] FILLS = {35, 36, 5, 9, 13, 17, 21, 29, 33, 25};
+    static final int[] SPECIALS = {ATTRIBUTE, SPECIAL, SKILL, WHITE, BLACK, MASTER, 0x2055, 0x2056, 0x2057, 0x2058, 0x2059, 0x205A,
+            0x205B, 0x205C, 0x205D, LUCK_SPHERE, CLEAR, RETURN, FRIEND, TELEPORT, WARP};
+
+    /** The node a fill sphere makes of an empty one, or -1. */
+    static int fillType(int sphere) {
+        return sphere >= HP_SPHERE && sphere <= LUCK_SPHERE ? FILLS[sphere - HP_SPHERE] : -1;
+    }
+
+    static boolean isStat(int type) {
+        return type >= 2 && type <= 38;
+    }
+
+    private static boolean ofKind(int sphere, int type) {
+        switch (sphere) {
+            case ATTRIBUTE: return isStat(type);
+            case SPECIAL: return type >= 58 && type <= 77;
+            case SKILL: return type >= 42 && type <= 57;
+            case WHITE: return type >= 78 && type <= 99;
+            case BLACK: return type >= 100 && type <= 118;
+            default: return false;
+        }
+    }
+
+    /** Whether `sphere` (one of SPECIALS) can be used by `who` on `node`; `party` has a bit per character in the party. */
+    static boolean fits(SphereGridView g, int who, int node, int sphere, int party) {
+        final int at = g.position(who), type = g.type(node), bits = g.activatedBits(node), self = 1 << who, allies = bits & 0x7F & ~self;
+        final boolean mine = (bits & self) != 0, near = node != at && linked(g, at, node);
+        switch (sphere) {
+            case ATTRIBUTE: case SPECIAL: case SKILL: case WHITE: case BLACK:
+                return ofKind(sphere, type) && allies != 0 && !mine;
+            case MASTER: return type != 1 && !isLock(type) && !mine;
+            case CLEAR: return near && isStat(type);
+            case RETURN: return node != at && mine;
+            case TELEPORT: return node != at && allies != 0;
+            case WARP: return node != at && !isLock(type);
+            case FRIEND:
+                if (node == at) return false;
+                for (int k = 0; k < 7; ++k) if (k != who && (party & (1 << k)) != 0 && g.position(k) == node) return true;
+                return false;
+            default:
+                return sphere >= HP_SPHERE && sphere <= LUCK_SPHERE && type == 1 && (node == at || near);
+        }
+    }
+
+    /** Uses special sphere `sphere` for `who` on `node` without any menu. Returns null when done, otherwise a message. */
+    static String useSpecial(SphereGridView g, int who, int node, int sphere, int party) throws InterruptedException {
+        if (!fits(g, who, node, sphere, party)) return "That sphere can't be used there.";
+        final int slot = itemSlot(sphere), count = slot < 0 ? 0 : DualActivity.peek1(FfxMenu.INV_COUNTS + slot, 1);
+        if (count <= 0) return "None of that sphere left.";
+        final int flags = SphereGridView.NODES + 2 * node, bits = g.activatedBits(node);
+        int recalc = 0;  // who to recalculate afterwards
+        if (sphere >= ATTRIBUTE && sphere <= MASTER) {
+            DualActivity.nativePoke(flags + 1, 1, DualActivity.peek1(flags + 1, 1) | (1 << who));
+            recalc = 1 << who;
+        } else if (sphere >= HP_SPHERE && sphere <= LUCK_SPHERE) {
+            DualActivity.nativePoke(flags, 1, FILLS[sphere - HP_SPHERE]);
+        } else if (sphere == CLEAR) {
+            DualActivity.nativePoke(flags, 1, 1);
+            DualActivity.nativePoke(flags + 1, 1, 0);
+            recalc = bits & 0x7F;
+        } else {
+            DualActivity.nativePoke(SphereGridView.POSITIONS + 2 * who, 2, node);
+        }
+        if (guestCall(ITEM_CHANGE, sphere, -1) < 0) return "Done, but the sphere was not taken yet.";
+        for (int k = 0; k < 7; ++k)
+            if ((recalc & (1 << k)) != 0 && guestCall(RECALCULATE, k, 0) < 0) return "Done, but the game did not recalculate yet.";
+        return null;
+    }
+
     // ---------------------------------------------------------------------------------------------------- the two actions
 
     /** Activates `node` for character `who` with sphere `sphere` (the node is next to where they stand). Returns what happened. */

@@ -14,6 +14,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -134,7 +135,9 @@ final class FfxMenu extends FrameLayout {
     private String[] nodeNames, nodeDescs;
     private int nodeSearchTick = -100;
     private int menuTicks;
-    private TextView sphereActivate, sphereMove;
+    private TextView sphereActivate, sphereMove, sphereOther;
+    private LinearLayout sphereBar, sphereChoices;  // the buttons under the map, and the special spheres that fit (Other spheres)
+    private HorizontalScrollView sphereChoiceScroll;
     private int itemModeFor = -1;          // the item whose mode the game was asked for (selectItem)
     private boolean itemForParty;          // and whether it goes to the whole party (the game's mode 0)
     private int activateSphere;  // the sphere the Activate button uses
@@ -319,24 +322,28 @@ final class FfxMenu extends FrameLayout {
         shp.setMargins(0, 10, 0, 10);
         spherePage.addView(sphereHolder, shp);
         // under the map: Activate and Move here for the tapped node (when they apply), and the game's own grid
-        LinearLayout sphereBar = new LinearLayout(context);
+        sphereBar = new LinearLayout(context);
         sphereBar.setOrientation(LinearLayout.HORIZONTAL);
         sphereActivate = text("", 18, GOLD, true);
         sphereMove = text("", 18, TEXT, true);
+        sphereOther = text("Other spheres", 18, TEXT, true);
         TextView useGrid = text("Game's grid", 18, TEXT, true);
-        TextView[] barButtons = {sphereActivate, sphereMove, useGrid};
+        TextView[] barButtons = {sphereActivate, sphereMove, sphereOther, useGrid};
         for (TextView b : barButtons) {
             b.setGravity(Gravity.CENTER);
             b.setSingleLine(true);
             b.setEllipsize(TextUtils.TruncateAt.END);
             b.setPadding(10, 0, 10, 0);
             b.setBackground(panel(CMD_TOP, CMD_BOTTOM, b == sphereActivate ? GOLD : RIM, 12));
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, b == useGrid ? 0.8f : 1.3f);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT,
+                    b == useGrid ? 0.8f : b == sphereOther ? 1.0f : 1.3f);
             blp.setMargins(4, 0, 4, 0);
             sphereBar.addView(b, blp);
         }
         sphereActivate.setVisibility(View.GONE);
         sphereMove.setVisibility(View.GONE);
+        sphereOther.setVisibility(View.GONE);
+        sphereOther.setOnClickListener(v -> showSphereChoices(true));
         sphereActivate.setOnClickListener(v -> sphereAction(true));
         sphereMove.setOnClickListener(v -> sphereAction(false));
         useGrid.setOnClickListener(v -> {
@@ -344,6 +351,14 @@ final class FfxMenu extends FrameLayout {
             openGameMenu(CMD_SPHERE);
         });
         spherePage.addView(sphereBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 76));
+        // in place of the bar after Other spheres: a button per special sphere that fits the tapped node, and Back
+        sphereChoiceScroll = new HorizontalScrollView(context);
+        sphereChoiceScroll.setHorizontalScrollBarEnabled(false);
+        sphereChoices = new LinearLayout(context);
+        sphereChoices.setOrientation(LinearLayout.HORIZONTAL);
+        sphereChoiceScroll.addView(sphereChoices, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        sphereChoiceScroll.setVisibility(View.GONE);
+        spherePage.addView(sphereChoiceScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 76));
         body.addView(spherePage);
         sphereGrid.loadLayout(context.getExternalFilesDir(null));
 
@@ -745,7 +760,10 @@ final class FfxMenu extends FrameLayout {
     private void updateSphereButtons(int node) {
         sphereActivate.setVisibility(View.GONE);
         sphereMove.setVisibility(View.GONE);
+        sphereOther.setVisibility(View.GONE);
+        showSphereChoices(false);
         if (node < 0 || busy || !sphereGrid.hasLayout() || !joined(statusChar)) return;
+        if (!specialsFor(node).isEmpty()) sphereOther.setVisibility(View.VISIBLE);
         loadItemTable();  // for the sphere's name
         final int who = statusChar, at = sphereGrid.position(who), t = sphereGrid.type(node), bit = 1 << who;
         if ((sphereGrid.activatedBits(node) & bit) == 0 && SphereActions.linked(sphereGrid, at, node)) {
@@ -776,6 +794,7 @@ final class FfxMenu extends FrameLayout {
         help.setText(activate ? name + ": using a " + sphereName + " on " + nodeName + "..." : "Moving " + name + "...");
         sphereActivate.setVisibility(View.GONE);
         sphereMove.setVisibility(View.GONE);
+        sphereOther.setVisibility(View.GONE);
         host.presses().execute(() -> {
             String result;
             try {
@@ -795,6 +814,94 @@ final class FfxMenu extends FrameLayout {
                 updateSphereButtons(sphereGrid.picked());
             });
         });
+    }
+
+    /** A bit per character in the party (for the Friend Sphere). */
+    private static int partyBits() {
+        int bits = 0;
+        for (int k = 0; k < 7; ++k) if (joined(k)) bits |= 1 << k;
+        return bits;
+    }
+
+    /** The special spheres held that the chosen character can use on `node`. */
+    private List<Integer> specialsFor(int node) {
+        List<Integer> out = new ArrayList<>();
+        final int party = partyBits();
+        for (int sphere : SphereActions.SPECIALS)
+            if (SphereActions.fits(sphereGrid, statusChar, node, sphere, party) && itemCount(sphere) > 0) out.add(sphere);
+        return out;
+    }
+
+    /** Other spheres: swaps the bar under the map for a button per special sphere that fits the tapped node (true), or back (false). */
+    private void showSphereChoices(boolean show) {
+        sphereChoices.removeAllViews();
+        sphereChoiceScroll.setVisibility(show ? View.VISIBLE : View.GONE);
+        sphereBar.setVisibility(show ? View.GONE : View.VISIBLE);
+        if (!show) return;
+        loadItemTable();
+        final int node = sphereGrid.picked();
+        List<Integer> spheres = node < 0 ? new ArrayList<>() : specialsFor(node);
+        for (int sphere : spheres) {
+            TextView b = text(itemName(sphere) + " " + itemCount(sphere), 18, GOLD, true);
+            b.setOnClickListener(v -> useSpecialSphere(sphere));
+            addChoice(b);
+        }
+        TextView back = text("Back", 18, TEXT, true);
+        back.setOnClickListener(v -> showSphereChoices(false));
+        addChoice(back);
+        help.setText(spheres.isEmpty() ? "No special sphere fits there." : "Which sphere?");
+    }
+
+    private void addChoice(TextView b) {
+        b.setGravity(Gravity.CENTER);
+        b.setSingleLine(true);
+        b.setPadding(22, 0, 22, 0);
+        b.setBackground(panel(CMD_TOP, CMD_BOTTOM, RIM, 12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        lp.setMargins(4, 0, 4, 0);
+        sphereChoices.addView(b, lp);
+    }
+
+    /** Uses a special sphere on the tapped node, straight to the save data and the game's own routines (no menu). */
+    private void useSpecialSphere(final int sphere) {
+        final int node = sphereGrid.picked(), who = statusChar, party = partyBits();
+        if (node < 0 || busy) return;
+        busy = true;
+        final String name = NAMES[who], sphereName = itemName(sphere);
+        final int t = sphereGrid.type(node);
+        final String nodeName = nodeNames != null && t >= 0 && t < NODE_TYPES ? nodeNames[t] : "the node";
+        final String fill = fillName(sphere);
+        help.setText(name + ": using a " + sphereName + "...");
+        showSphereChoices(false);
+        sphereActivate.setVisibility(View.GONE);
+        sphereMove.setVisibility(View.GONE);
+        sphereOther.setVisibility(View.GONE);
+        host.presses().execute(() -> {
+            String result;
+            try {
+                String failed = SphereActions.useSpecial(sphereGrid, who, node, sphere, party);
+                if (failed != null) result = failed;
+                else if (sphere >= SphereActions.RETURN) result = name + " moved.";
+                else if (sphere == SphereActions.CLEAR) result = nodeName + " cleared.";
+                else if (sphere >= SphereActions.HP_SPHERE) result = "The empty node became " + fill + ".";
+                else result = name + " activated " + nodeName + ".";
+            } catch (InterruptedException e) {
+                result = "";
+            }
+            final String text = result;
+            post(() -> {
+                busy = false;
+                sphereGrid.refreshLive();
+                if (sphere >= SphereActions.RETURN) sphereGrid.setWho(who);
+                help.setText(text);
+                updateSphereButtons(sphereGrid.picked());
+            });
+        });
+    }
+
+    private String fillName(int sphere) {
+        int t = SphereActions.fillType(sphere);
+        return nodeNames != null && t >= 0 && t < NODE_TYPES ? nodeNames[t] : "a stat node";
     }
 
     private String gearName(int nameId, int owner) {
