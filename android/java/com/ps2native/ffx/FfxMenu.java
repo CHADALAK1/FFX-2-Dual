@@ -71,6 +71,10 @@ final class FfxMenu extends FrameLayout {
     // three slots 0x90 apart from BATTLE_HP, in the order the game lists them; +0 HP, +0x18 MP. Who is in each slot: u16 character
     // numbers from BATTLE_WHO. Max HP and MP come from the character blocks.
     static final int BATTLE_WHO = 0x6763A8, BATTLE_HP = 0x6763BC, BATTLE_SLOT = 0x90, BATTLE_MP = 0x18, BATTLE_SLOTS = 3;
+    // Overdrive: +0x28 of a slot is how much of its gauge bar is filled, in the game's pixels (155 = full: the OVERDRIVE tab shows
+    // and Left on the command menu opens it, Right closes it). While that menu is open SUBMENU_KIND is 4 (and LIST_OPEN not 0); it
+    // holds one entry (Swordplay for Tidus).
+    static final int OD_BAR = 0x28, OD_BAR_FULL = 155, SUBMENU_KIND = 0x32189D, SUBMENU_OVERDRIVE = 4;
     // where the game draws them, in parts of its picture: the list window (two columns, three rows) and the help line
     static final float[] LIST_WINDOW = {0.0f, 0.80f, 0.73f, 0.18f}, HELP_LINE = {0.0f, 0.0f, 1.0f, 0.095f};
     static final float LIST_ROW0 = 0.841f, LIST_ROW_STEP = 0.048f, LIST_COLUMN_SPLIT = 0.40f;
@@ -782,6 +786,10 @@ final class FfxMenu extends FrameLayout {
         host.presses().execute(() -> {
             try {
                 if (DualActivity.peek1(LIST_OPEN, 1) == 0) return;
+                if (DualActivity.peek1(SUBMENU_KIND, 1) == SUBMENU_OVERDRIVE) {  // one entry: take it
+                    DualActivity.press(DualActivity.CROSS);
+                    return;
+                }
                 final int target = DualActivity.peek1(LIST_FIRST, 2) + row * 2 + col;
                 for (int attempt = 0; attempt < 3; ++attempt) {
                     int at = DualActivity.peek1(LIST_CURSOR, 2);
@@ -807,6 +815,8 @@ final class FfxMenu extends FrameLayout {
         final boolean listOpen = !ready && DualActivity.peek1(LIST_OPEN, 1) != 0;
         final boolean targeting = !ready && DualActivity.peek1(TARGETING, 1) == 1;
         setBattleView(ready ? VIEW_COMMANDS : targeting ? VIEW_TARGET : listOpen ? VIEW_LIST : VIEW_WAIT);
+        final boolean odReady = ready && overdriveFull(turn);
+        final boolean odMenu = listOpen && !targeting && DualActivity.peek1(SUBMENU_KIND, 1) == SUBMENU_OVERDRIVE;
         byte[] raw = read(listAt, 32);
         final List<Integer> ids = new ArrayList<>();
         for (int i = 0; i < 16; ++i) {
@@ -814,15 +824,19 @@ final class FfxMenu extends FrameLayout {
             if (id == 0xFF || id == 0xFFFF || id == 0) break;
             ids.add(id);
         }
-        String key = turn + ":" + ready + ":" + battleView + ":" + ids + (battleNames != null);
+        String key = turn + ":" + ready + ":" + battleView + ":" + ids + (battleNames != null) + odReady + odMenu;
         if (key.equals(battleKey)) return;
         battleKey = key;
         String who = turn >= 0 && turn < NAMES.length ? NAMES[turn] : "";
-        battleTitle.setText(ready ? who + "'s turn" : battleView == VIEW_LIST ? "Tap a name above"
+        battleTitle.setText(ready ? who + "'s turn" : odMenu ? "Overdrive: tap it above" : battleView == VIEW_LIST ? "Tap a name above"
                 : battleView == VIEW_TARGET ? "Choose a target: \u25C0 \u25B6, then Confirm" : "Waiting...");
         battleTitle.setTextColor(ready || battleView == VIEW_LIST || battleView == VIEW_TARGET ? GOLD : DIM);
         battleCommands.removeAllViews();
+        if (odMenu) battleCommands.addView(battleButton("▶  Back to commands", RIM, DualActivity.RIGHT),
+                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 110));
         if (!ready) return;  // a list or a target: the window above and the pad below
+        if (odReady) battleCommands.addView(battleButton("◀  Overdrive", GOLD, DualActivity.LEFT),
+                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         for (int i = 0; i < ids.size(); i += 2) {
             LinearLayout r = new LinearLayout(getContext());
             r.setOrientation(LinearLayout.HORIZONTAL);
@@ -841,6 +855,32 @@ final class FfxMenu extends FrameLayout {
             }
             battleCommands.addView(r, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         }
+    }
+
+    /** Whether the gauge of the character whose turn it is is full (its slot's bar is filled to the end). */
+    private boolean overdriveFull(int turn) {
+        final byte[] who = read(BATTLE_WHO, 2 * BATTLE_SLOTS);
+        for (int i = 0; i < BATTLE_SLOTS && who.length >= 2 * (i + 1); ++i)
+            if (u16(who, 2 * i) == turn) return DualActivity.peek1(BATTLE_HP + i * BATTLE_SLOT + OD_BAR, 4) >= OD_BAR_FULL;
+        return false;
+    }
+
+    /** A wide button on the battle panel that presses one button in the game (Overdrive: Left; back from it: Right). */
+    private TextView battleButton(String label, int rim, final int button) {
+        TextView b = text(label, 22, rim == GOLD ? GOLD : TEXT, true);
+        b.setGravity(Gravity.CENTER_VERTICAL);
+        b.setPadding(28, 0, 12, 0);
+        b.setBackground(panel(CMD_TOP, CMD_BOTTOM, rim, 14));
+        b.setOnClickListener(v -> host.presses().execute(() -> {
+            try {
+                DualActivity.press(button);
+            } catch (InterruptedException ignored) {
+            }
+        }));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        lp.setMargins(4, 4, 4, 4);
+        b.setLayoutParams(lp);
+        return b;
     }
 
     /** The front line's HP and MP from the battle's own copies; the active character's name in gold. */
