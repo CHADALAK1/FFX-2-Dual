@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,21 @@ extern "C" int SDL_main(int, char **) {
     // The runner's stderr is its log; on Android it would go nowhere, so it goes to a file next to the disc as well.
     std::freopen((files + "/stderr.txt").c_str(), "w", stderr);
     std::setvbuf(stderr, nullptr, _IOLBF, 0);
+
+    // env.txt: NAME=value lines set before the runner starts (the switches the desktop runner takes from the environment, such as
+    // PS2_WATCH=addr,len for the write watch); lines starting with # are left out.
+    if (std::FILE *env = std::fopen((files + "/env.txt").c_str(), "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof line, env)) {
+            std::string s = line;
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+            const std::size_t eq = s.find('=');
+            if (s.empty() || s[0] == '#' || eq == std::string::npos) continue;
+            setenv(s.substr(0, eq).c_str(), s.substr(eq + 1).c_str(), 1);
+            std::fprintf(stderr, "[env] %s\n", s.c_str());
+        }
+        std::fclose(env);
+    }
 
     std::vector<std::string> args = {
         "ps2run", "--disc", disc, "--fullscreen", "--game-dir", files, "--memcard", files + "/game.ps2",
