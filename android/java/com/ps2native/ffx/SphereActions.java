@@ -1,0 +1,335 @@
+package com.ps2native.ffx;
+
+import java.util.ArrayDeque;
+import java.util.Arrays;
+
+/**
+ * Using spheres and moving on the Sphere Grid from the live map, by driving the game's own grid the way a player would (the game
+ * does the rest: what a node gives, what it costs, whether it is allowed at all). Runs on the presses thread; every step checks
+ * where the game got to and backs out when something is not as expected.
+ *
+ * The game's grid (FFX US, from RAM dumps with it open; addresses relative to node 0's record, which is found by its position):
+ *  - the menu state (0x323B7C) is 29 while the grid is open
+ *  - STATE: 255 on the grid (looking around, choosing a node, moving), 7 the Move/Use menu, 8 the sphere list
+ *  - MENU: the Move/Use cursor (0 Move, 1 Use)
+ *  - LIST: the sphere list's cursor (u16); its entries follow at ENTRIES, 12 bytes each, the sphere's item number first
+ *  - CURSOR: the node the grid's cursor is on (u16). Using a sphere puts it on a node that sphere can open; X activates it. In Move it
+ *    steps node to node along the links with the d-pad (diagonals are two directions at once); X moves there.
+ *  - PICKING: 1 while choosing a node (Use) or moving
+ * From the grid: Circle, then Up and X on "Exit to Menu?" go back to the main menu (state 5); Circle closes it.
+ */
+final class SphereActions {
+    static final int MENU_SPHERE_GRID = 29, MENU_MAIN = 5, MENU_PICK = 7, CHAR_CURSOR = 0x67F874;
+    static final int STATE = -0x80E, MENU = -0x1836, LIST = -0x14F6, ENTRIES = -0x14C6, CURSOR = 0xFAFE, PICKING = 0xFD6D;
+    static final int STATE_GRID = 255, STATE_MENU = 7, STATE_LIST = 8;
+    static final int POWER = 0x2046, MANA = 0x2047, SPEED = 0x2048, ABILITY = 0x2049, FORTUNE = 0x204A, KEY1 = 0x2051, KEY2 = 0x2052,
+            KEY3 = 0x2053, KEY4 = 0x2054;
+
+    private SphereActions() {
+    }
+
+    /** The sphere that activates a node of this type (from the game's sphere descriptions), or 0 for none (empty nodes). */
+    static int sphereFor(int type) {
+        if (type == 39) return KEY1;
+        if (type == 40) return KEY2;
+        if (type == 0) return KEY3;
+        if (type == 41) return KEY4;
+        if (type == 1) return 0;
+        if ((type >= 2 && type <= 9) || type == 34 || type == 35) return POWER;    // strength, defense, HP
+        if ((type >= 10 && type <= 17) || (type >= 36 && type <= 38)) return MANA; // magic, magic defense, MP
+        if ((type >= 18 && type <= 21) || (type >= 26 && type <= 33)) return SPEED; // agility, evasion, accuracy
+        if (type >= 22 && type <= 25) return FORTUNE;                              // luck
+        if (type >= 42 && type <= 118) return ABILITY;
+        return 0;
+    }
+
+    static boolean isLock(int type) {
+        return type == 0 || (type >= 39 && type <= 41);
+    }
+
+    static boolean linked(SphereGridView g, int a, int b) {
+        for (int i = 0; i < g.linkCount(); ++i)
+            if ((g.linkA(i) == a && g.linkB(i) == b) || (g.linkA(i) == b && g.linkB(i) == a)) return true;
+        return false;
+    }
+
+    /** The shortest way from one node to another along the links, not through locks; null when there is none. */
+    static int[] path(SphereGridView g, int from, int to) {
+        final int n = g.nodeCount();
+        if (from < 0 || to < 0 || from >= n || to >= n) return null;
+        int[] prev = new int[n];
+        Arrays.fill(prev, -2);
+        prev[from] = -1;
+        ArrayDeque<Integer> queue = new ArrayDeque<>();
+        queue.add(from);
+        while (!queue.isEmpty()) {
+            int at = queue.poll();
+            if (at == to) break;
+            for (int i = 0; i < g.linkCount(); ++i) {
+                int other = g.linkA(i) == at ? g.linkB(i) : g.linkB(i) == at ? g.linkA(i) : -1;
+                if (other < 0 || prev[other] != -2 || isLock(g.type(other))) continue;
+                prev[other] = at;
+                queue.add(other);
+            }
+        }
+        if (prev[to] == -2) return null;
+        int len = 0;
+        for (int at = to; at != -1; at = prev[at]) ++len;
+        int[] out = new int[len];
+        for (int at = to, k = len - 1; at != -1; at = prev[at], --k) out[k] = at;
+        return out;
+    }
+
+    // ---------------------------------------------------------------------------------------------------- the two actions
+
+    /** Activates `node` for character `who` with sphere `sphere` (the node is next to where they stand). Returns what happened. */
+    static String activate(SphereGridView g, int who, int node, int sphere, String sphereName) throws InterruptedException {
+        int base = openGrid(g, who);
+        if (base < 0) {
+            closeMenu();
+            return "The Sphere Grid could not be opened right now.";
+        }
+        int typeBefore = -1;
+        try {
+            if (!openMenu(base, 1)) return "The grid's Use command did not open.";
+            int row = listRow(base, sphere);
+            if (row < 0) return "No " + sphereName + " in the sphere list.";
+            if (!moveTo(base + LIST, 2, row, DualActivity.UP, DualActivity.DOWN)) return "Could not pick the " + sphereName + ".";
+            DualActivity.press(DualActivity.CROSS);
+            Thread.sleep(900);
+            if (peek(base + PICKING, 1) != 1) return "The " + sphereName + " can't be used there now.";
+            if (!steer(g, base, node, false)) return "The game would not choose that node with the " + sphereName + ".";
+            typeBefore = peek(SphereGridView.NODES + 2 * node, 1);
+            DualActivity.press(DualActivity.CROSS);
+            for (int i = 0; i < 20 && !activated(who, node, typeBefore); ++i) Thread.sleep(150);
+            Thread.sleep(600);
+        } finally {
+            closeGrid(base);
+        }
+        // done when the node is theirs, or (a lock) when it has become something else: an opened lock is an empty node. Looked at
+        // after the grid closes too, in case the game only writes it then.
+        for (int i = 0; i < 20; ++i) {
+            if (activated(who, node, typeBefore)) return null;
+            Thread.sleep(150);
+        }
+        return "The node was not activated.";
+    }
+
+    private static boolean activated(int who, int node, int typeBefore) {
+        return (peek(SphereGridView.NODES + 2 * node + 1, 1) & (1 << who)) != 0 || peek(SphereGridView.NODES + 2 * node, 1) != typeBefore;
+    }
+
+    /** Moves character `who` to `node` along the links. Returns what happened, or null when they are there. */
+    static String move(SphereGridView g, int who, int node) throws InterruptedException {
+        int base = openGrid(g, who);
+        if (base < 0) {
+            closeMenu();
+            return "The Sphere Grid could not be opened right now.";
+        }
+        try {
+            if (!openMenu(base, 0)) return "The grid's Move command did not open.";
+            Thread.sleep(400);
+            if (peek(base + PICKING, 1) != 1) return "Moving isn't possible right now.";
+            if (!steer(g, base, node, true)) return "Couldn't get there (not enough S.LV, or the way is blocked).";
+            DualActivity.press(DualActivity.CROSS);
+            Thread.sleep(1500);  // the character walks there
+        } finally {
+            closeGrid(base);
+        }
+        // the game writes where the character stands when the grid closes
+        for (int i = 0; i < 20; ++i) {
+            if (peek(SphereGridView.POSITIONS + 2 * who, 2) == node) return null;
+            Thread.sleep(150);
+        }
+        return "The move did not happen.";
+    }
+
+    // ---------------------------------------------------------------------------------------------------- the game's grid
+
+    /** The game's menu, Sphere Grid, the character: the node records' address once that character's grid shows, or -1. */
+    private static int openGrid(SphereGridView g, int who) throws InterruptedException {
+        for (int attempt = 0; attempt < 3 && peek(FfxMenu.MENU_OPEN, 1) == 0; ++attempt) {
+            DualActivity.press(DualActivity.TRIANGLE);
+            waitFor(FfxMenu.MENU_OPEN, 1, 1, 1500);
+        }
+        if (peek(FfxMenu.MENU_OPEN, 1) == 0) return -1;
+        waitFor(FfxMenu.MENU_STATE, 1, MENU_MAIN, 2000);
+        Thread.sleep(600);  // the menu's opening animation
+        if (!moveTo(FfxMenu.MENU_CURSOR, 1, FfxMenu.CMD_SPHERE, DualActivity.UP, DualActivity.DOWN)) return -1;
+        // the character picker (an X during the menu's animation is not taken, so again if it does not come); its cursor goes back to
+        // the last one picked as it opens, so it is only moved once the picker is there
+        boolean picker = false;
+        for (int attempt = 0; attempt < 3 && !picker; ++attempt) {
+            if (peek(FfxMenu.MENU_STATE, 1) == MENU_MAIN) DualActivity.press(DualActivity.CROSS);
+            picker = waitFor(FfxMenu.MENU_STATE, 1, MENU_PICK, 1200);
+        }
+        if (!picker) return -1;
+        Thread.sleep(400);
+        byte[] order = DualActivity.nativePeekBytes(FfxMenu.PARTY_ORDER, 8);
+        int row = -1;
+        // the first match: the list ends in zeros, and 0 is also Tidus
+        for (int i = 0; i < order.length && row < 0 && (order[i] & 0xFF) != 0xFF; ++i) if ((order[i] & 0xFF) == who) row = i;
+        if (row < 0 || !moveTo(CHAR_CURSOR, 1, row, DualActivity.UP, DualActivity.DOWN)) return -1;
+        Thread.sleep(250);
+        if (peek(CHAR_CURSOR, 1) != row) return -1;
+        DualActivity.press(DualActivity.CROSS);
+        final int at = g.position(who);
+        for (int i = 0; i < 40; ++i) {
+            Thread.sleep(200);
+            if (peek(FfxMenu.MENU_STATE, 1) != MENU_SPHERE_GRID) continue;
+            int base = SphereGridView.findNodeTable();
+            if (base >= 0 && peek(base + STATE, 1) == STATE_GRID && peek(base + CURSOR, 2) == at) {
+                Thread.sleep(1000);  // the grid's opening
+                return base;
+            }
+        }
+        return -1;
+    }
+
+    /** X on the character's node, then Move (0) or Use (1) in the menu that opens. */
+    private static boolean openMenu(int base, int entry) throws InterruptedException {
+        boolean open = false;
+        for (int attempt = 0; attempt < 3 && !open; ++attempt) {  // an X while the grid is still settling is not taken
+            DualActivity.press(DualActivity.CROSS);
+            open = waitFor(base + STATE, 1, STATE_MENU, 1200);
+        }
+        if (!open) return false;
+        Thread.sleep(200);
+        if (!moveTo(base + MENU, 1, entry, DualActivity.UP, DualActivity.DOWN)) return false;
+        DualActivity.press(DualActivity.CROSS);
+        if (entry == 1) {
+            if (!waitFor(base + STATE, 1, STATE_LIST, 2000)) return false;
+            Thread.sleep(200);
+        }
+        return true;
+    }
+
+    /** The sphere list's row holding sphere `id`, or -1. */
+    private static int listRow(int base, int id) {
+        int count = Math.min(64, peek(base + LIST + 6, 2));
+        byte[] e = DualActivity.nativePeekBytes(base + ENTRIES, 12 * count);
+        for (int r = 0; r * 12 + 1 < e.length; ++r) if (((e[r * 12] & 0xFF) | (e[r * 12 + 1] & 0xFF) << 8) == id) return r;
+        return -1;
+    }
+
+    /**
+     * Steps the grid's cursor to `target`: each step toward the next node on the way (the first part of the link, an arc's tangent),
+     * then a look at where it went; the way is worked out again from wherever it is. `alongLinks` (Move) follows the path; otherwise
+     * (choosing a node for a sphere) it just heads for the target.
+     */
+    private static boolean steer(SphereGridView g, int base, int target, boolean alongLinks) throws InterruptedException {
+        for (int presses = 0; presses < 60; ++presses) {
+            int at = peek(base + CURSOR, 2);
+            if (at == target) return true;
+            if (at < 0 || at >= g.nodeCount()) return false;
+            int next = target;
+            if (alongLinks) {
+                int[] way = path(g, at, target);
+                if (way == null || way.length < 2) return false;
+                next = way[1];
+            }
+            double angle = departure(g, at, next);
+            boolean moved = false;
+            for (double tryAngle : new double[]{angle, angle + Math.PI / 4, angle - Math.PI / 4}) {
+                DualActivity.press(direction(tryAngle));
+                Thread.sleep(250);
+                int now = peek(base + CURSOR, 2);
+                if (now != at) {
+                    moved = true;
+                    break;
+                }
+            }
+            if (!moved) return false;
+        }
+        return peek(base + CURSOR, 2) == target;
+    }
+
+    /** The direction (radians, screen axes: y down) in which the link from `a` to `b` leaves `a`. */
+    private static double departure(SphereGridView g, int a, int b) {
+        float ax = g.nodeX(a), ay = g.nodeY(a), bx = g.nodeX(b), by = g.nodeY(b);
+        for (int i = 0; i < g.linkCount(); ++i) {
+            if (!((g.linkA(i) == a && g.linkB(i) == b) || (g.linkA(i) == b && g.linkB(i) == a))) continue;
+            int arc = g.linkArc(i);
+            if (arc < 0 || arc >= g.nodeCount()) break;
+            // an arc: leaves along the tangent, the side that heads toward b
+            double rx = ax - g.nodeX(arc), ry = ay - g.nodeY(arc), tx = -ry, ty = rx;
+            if (tx * (bx - ax) + ty * (by - ay) < 0) {
+                tx = -tx;
+                ty = -ty;
+            }
+            return Math.atan2(ty, tx);
+        }
+        return Math.atan2(by - ay, bx - ax);
+    }
+
+    /** The d-pad buttons nearest a direction: one of eight (diagonals are two buttons). */
+    private static int direction(double angle) {
+        int k = (int) Math.round(angle / (Math.PI / 4));
+        k = ((k % 8) + 8) % 8;  // 0 right, 2 down, 4 left, 6 up
+        switch (k) {
+            case 0: return DualActivity.RIGHT;
+            case 1: return DualActivity.DOWN | DualActivity.RIGHT;
+            case 2: return DualActivity.DOWN;
+            case 3: return DualActivity.DOWN | DualActivity.LEFT;
+            case 4: return DualActivity.LEFT;
+            case 5: return DualActivity.UP | DualActivity.LEFT;
+            case 6: return DualActivity.UP;
+            default: return DualActivity.UP | DualActivity.RIGHT;
+        }
+    }
+
+    /** Back out of whatever part of the grid is showing, leave the grid (Yes on "Exit to Menu?") and close the menu. */
+    private static void closeGrid(int base) throws InterruptedException {
+        int backs = 0;  // Circles while choosing a node or moving (the flag can stay set afterwards, so at most two)
+        for (int i = 0; i < 8 && peek(FfxMenu.MENU_STATE, 1) == MENU_SPHERE_GRID; ++i) {
+            int state = peek(base + STATE, 1);
+            boolean picking = state == STATE_GRID && peek(base + PICKING, 1) == 1 && backs < 2;
+            if (picking) ++backs;
+            if (state == STATE_MENU || state == STATE_LIST || picking) {
+                DualActivity.press(DualActivity.CIRCLE);
+                Thread.sleep(600);
+                continue;
+            }
+            DualActivity.press(DualActivity.CIRCLE);  // "Exit to Menu?" with No chosen
+            Thread.sleep(700);
+            DualActivity.press(DualActivity.UP);
+            Thread.sleep(250);
+            DualActivity.press(DualActivity.CROSS);
+            waitFor(FfxMenu.MENU_STATE, 1, MENU_MAIN, 2500);
+            Thread.sleep(300);
+        }
+        closeMenu();
+    }
+
+    /** Circle until the game's menu is closed (outside the grid). */
+    private static void closeMenu() throws InterruptedException {
+        for (int i = 0; i < 5 && peek(FfxMenu.MENU_OPEN, 1) != 0 && peek(FfxMenu.MENU_STATE, 1) != MENU_SPHERE_GRID; ++i) {
+            DualActivity.press(DualActivity.CIRCLE);
+            Thread.sleep(400);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------- small helpers
+
+    private static int peek(int addr, int size) {
+        return DualActivity.peek1(addr, size);
+    }
+
+    private static boolean waitFor(int addr, int size, int value, int ms) throws InterruptedException {
+        for (int t = 0; t < ms; t += 50) {
+            if (peek(addr, size) == value) return true;
+            Thread.sleep(50);
+        }
+        return peek(addr, size) == value;
+    }
+
+    private static boolean moveTo(int addr, int size, int target, int less, int more) throws InterruptedException {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            int at = peek(addr, size);
+            if (at == target) return true;
+            for (int k = 0; k < Math.abs(target - at) && k < 64; ++k) DualActivity.press(target > at ? more : less);
+            Thread.sleep(120);
+        }
+        return peek(addr, size) == target;
+    }
+}

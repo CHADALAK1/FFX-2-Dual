@@ -171,6 +171,54 @@ final class SphereGridView extends View {
         }
     }
 
+    /** Where the game's node records start (node 0's record), or -1. They stay in memory after the grid closes, so whether the grid is
+     *  open is told by the menu state, not by this. */
+    static int findNodeTable() {
+        final byte[] node0 = {(byte) 0xFF, (byte) 0xFF, 0x3C, (byte) 0xFE, 0, 0};  // x -1, y -452
+        int from = 0x100000;
+        for (int tries = 0; tries < 8; ++tries) {
+            int hit = DualActivity.nativeFind(node0, from, 0x2000000);
+            if (hit < 0) return -1;
+            from = hit + 1;
+            byte[] t = DualActivity.nativePeekBytes(hit - 2, 3 * NODE_RECORD);
+            if (t.length == 3 * NODE_RECORD && s16(t, NODE_RECORD + 2) == -1 && s16(t, NODE_RECORD + 4) == -400 && s16(t, 2 * NODE_RECORD + 4) == -504)
+                return hit - 2;
+        }
+        return -1;
+    }
+
+    int nodeCount() {
+        return count;
+    }
+
+    float nodeX(int n) {
+        return nodeX[n];
+    }
+
+    float nodeY(int n) {
+        return nodeY[n];
+    }
+
+    int linkCount() {
+        return count == 0 ? 0 : linkA.length;
+    }
+
+    int linkA(int i) {
+        return linkA[i];
+    }
+
+    int linkB(int i) {
+        return linkB[i];
+    }
+
+    int linkArc(int i) {
+        return linkArc[i];
+    }
+
+    int position(int who) {
+        return positions[who];
+    }
+
     /** Looks for the layout in memory (only there while the game's own grid is open); keeps it in dir when found. */
     boolean captureLayout(File dir) {
         final byte[] node0 = {(byte) 0xFF, (byte) 0xFF, 0x3C, (byte) 0xFE, 0, 0};  // x -1, y -452

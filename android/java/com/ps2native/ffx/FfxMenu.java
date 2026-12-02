@@ -134,6 +134,8 @@ final class FfxMenu extends FrameLayout {
     private String[] nodeNames, nodeDescs;
     private int nodeSearchTick = -100;
     private int menuTicks;
+    private TextView sphereActivate, sphereMove;
+    private int activateSphere;  // the sphere the Activate button uses
     private int fieldTicks;           // how many refreshes in a row the field mark was seen
     private final BattleRow[] battleCards = new BattleRow[BATTLE_SLOTS];
 
@@ -314,14 +316,32 @@ final class FfxMenu extends FrameLayout {
         LinearLayout.LayoutParams shp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         shp.setMargins(0, 10, 0, 10);
         spherePage.addView(sphereHolder, shp);
-        TextView useGrid = text("Open the game's grid (to use spheres)", 19, TEXT, true);
-        useGrid.setGravity(Gravity.CENTER);
-        useGrid.setBackground(panel(CMD_TOP, CMD_BOTTOM, GOLD, 12));
+        // under the map: Activate and Move here for the tapped node (when they apply), and the game's own grid
+        LinearLayout sphereBar = new LinearLayout(context);
+        sphereBar.setOrientation(LinearLayout.HORIZONTAL);
+        sphereActivate = text("", 18, GOLD, true);
+        sphereMove = text("", 18, TEXT, true);
+        TextView useGrid = text("Game's grid", 18, TEXT, true);
+        TextView[] barButtons = {sphereActivate, sphereMove, useGrid};
+        for (TextView b : barButtons) {
+            b.setGravity(Gravity.CENTER);
+            b.setSingleLine(true);
+            b.setEllipsize(TextUtils.TruncateAt.END);
+            b.setPadding(10, 0, 10, 0);
+            b.setBackground(panel(CMD_TOP, CMD_BOTTOM, b == sphereActivate ? GOLD : RIM, 12));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, b == useGrid ? 0.8f : 1.3f);
+            blp.setMargins(4, 0, 4, 0);
+            sphereBar.addView(b, blp);
+        }
+        sphereActivate.setVisibility(View.GONE);
+        sphereMove.setVisibility(View.GONE);
+        sphereActivate.setOnClickListener(v -> sphereAction(true));
+        sphereMove.setOnClickListener(v -> sphereAction(false));
         useGrid.setOnClickListener(v -> {
             help.setText("Opening the Sphere Grid in the game's menu...");
             openGameMenu(CMD_SPHERE);
         });
-        spherePage.addView(useGrid, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 76));
+        spherePage.addView(sphereBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 76));
         body.addView(spherePage);
         sphereGrid.loadLayout(context.getExternalFilesDir(null));
 
@@ -692,8 +712,9 @@ final class FfxMenu extends FrameLayout {
         nodeDescs = descs;
     }
 
-    /** A node on the map was tapped: what it holds and who has activated it, on the help line. */
+    /** A node on the map was tapped: what it holds and who has activated it, on the help line; Activate and Move here when they apply. */
     private void nodePicked(int node) {
+        updateSphereButtons(node);
         if (node < 0) {
             help.setText("Drag to move, pinch or double tap to zoom, tap a node to see it.");
             return;
@@ -705,6 +726,73 @@ final class FfxMenu extends FrameLayout {
         for (int k = 0; k < 7; ++k)
             if ((bits & (1 << k)) != 0) by.append(by.length() == 0 ? "" : ", ").append(NAMES[k]);
         help.setText(name + (desc.isEmpty() || t == 1 ? "" : ": " + desc) + (by.length() > 0 ? "  (activated: " + by + ")" : ""));
+    }
+
+    /** How many of an item are held (0 when none). */
+    private int itemCount(int id) {
+        byte[] ids = read(INV_IDS, INV_SLOTS * 2), counts = read(INV_COUNTS, INV_SLOTS);
+        for (int i = 0; i < INV_SLOTS && 2 * i + 1 < ids.length && i < counts.length; ++i)
+            if (u16(ids, 2 * i) == id) return counts[i] & 0xFF;
+        return 0;
+    }
+
+    /**
+     * Activate: the node is next to where the chosen character stands, not yet theirs, and a sphere for it is held. Move here: there is
+     * a way to it (not through locks); the S.LV shown counts the nodes on the way they have not activated (the game decides in the end).
+     */
+    private void updateSphereButtons(int node) {
+        sphereActivate.setVisibility(View.GONE);
+        sphereMove.setVisibility(View.GONE);
+        if (node < 0 || busy || !sphereGrid.hasLayout() || !joined(statusChar)) return;
+        loadItemTable();  // for the sphere's name
+        final int who = statusChar, at = sphereGrid.position(who), t = sphereGrid.type(node), bit = 1 << who;
+        if ((sphereGrid.activatedBits(node) & bit) == 0 && SphereActions.linked(sphereGrid, at, node)) {
+            int sphere = SphereActions.sphereFor(t), have = sphere == 0 ? 0 : itemCount(sphere);
+            if (have > 0) {
+                activateSphere = sphere;
+                sphereActivate.setText("Activate (" + itemName(sphere) + " " + have + ")");
+                sphereActivate.setVisibility(View.VISIBLE);
+            }
+        }
+        if (node != at && !SphereActions.isLock(t)) {
+            int[] way = SphereActions.path(sphereGrid, at, node);
+            if (way != null) {
+                int cost = 0;
+                for (int k = 1; k < way.length; ++k) if ((sphereGrid.activatedBits(way[k]) & bit) == 0) ++cost;
+                sphereMove.setText("Move here (" + cost + " S.LV)");
+                sphereMove.setVisibility(View.VISIBLE);
+            }
+        }
+    }
+
+    /** Activate (true) or Move here (false) for the tapped node, through the game's own grid; the game pauses while it runs. */
+    private void sphereAction(final boolean activate) {
+        final int node = sphereGrid.picked(), who = statusChar, sphere = activateSphere;
+        if (node < 0 || busy) return;
+        busy = true;
+        final String name = NAMES[who], sphereName = itemName(sphere);
+        final int t = sphereGrid.type(node);
+        final String nodeName = nodeNames != null && t >= 0 && t < NODE_TYPES ? nodeNames[t] : "the node";
+        help.setText(activate ? name + ": using a " + sphereName + " on " + nodeName + "..." : "Moving " + name + "...");
+        sphereActivate.setVisibility(View.GONE);
+        sphereMove.setVisibility(View.GONE);
+        host.presses().execute(() -> {
+            String result;
+            try {
+                String failed = activate ? SphereActions.activate(sphereGrid, who, node, sphere, sphereName) : SphereActions.move(sphereGrid, who, node);
+                result = failed != null ? failed : activate ? (SphereActions.isLock(t) ? nodeName + " opened." : name + " activated " + nodeName + ".") : name + " moved.";
+            } catch (InterruptedException e) {
+                result = "";
+            }
+            final String text = result;
+            post(() -> {
+                busy = false;
+                sphereGrid.refreshLive();
+                if (!activate) sphereGrid.setWho(who);
+                help.setText(text);
+                updateSphereButtons(sphereGrid.picked());
+            });
+        });
     }
 
     private String gearName(int nameId, int owner) {
@@ -1115,7 +1203,10 @@ final class FfxMenu extends FrameLayout {
             tab.setOnClickListener(v -> {
                 statusChar = who;
                 rebuildTabs(tabs);
-                if (tabs == sphereTabs) sphereGrid.setWho(who);
+                if (tabs == sphereTabs) {
+                    sphereGrid.setWho(who);
+                    nodePicked(sphereGrid.picked());
+                }
                 lastEquip = lastAbility = "";
                 refresh();
             });
@@ -1245,7 +1336,8 @@ final class FfxMenu extends FrameLayout {
         if (waitFor(TARGET_OPEN, 1, 1, 1200)) {  // the target pop-up: the character's row in the menu's party order
             byte[] order = read(PARTY_ORDER, 8);
             int row = -1;
-            for (int i = 0; i < order.length && (order[i] & 0xFF) != 0xFF; ++i) if ((order[i] & 0xFF) == who) row = i;
+            // the first match: the list ends in zeros, and 0 is also Tidus
+            for (int i = 0; i < order.length && row < 0 && (order[i] & 0xFF) != 0xFF; ++i) if ((order[i] & 0xFF) == who) row = i;
             if (row < 0 || !moveTo(TARGET_CURSOR, 1, row, DualActivity.UP, DualActivity.DOWN)) return false;
             DualActivity.press(DualActivity.CROSS);
         }
