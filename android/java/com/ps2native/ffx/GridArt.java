@@ -107,6 +107,24 @@ final class GridArt {
         return backgroundFixed;
     }
 
+    /**
+     * The node types the player's full-grid picture shows (kept in bg_types.bin): read when kept, otherwise `now` is kept as them
+     * (the first time the map is drawn with the picture, from the save as loaded). A node whose type is not its type here was
+     * filled or cleared since, and the map draws its icon over the picture's.
+     */
+    byte[] baseTypes(byte[] now) {
+        File f = new File(dir, "bg_types.bin");
+        try {
+            if (f.exists()) return java.nio.file.Files.readAllBytes(f.toPath());
+            try (FileOutputStream out = new FileOutputStream(f)) {
+                out.write(now);
+            }
+        } catch (IOException ignored) {
+            // compared with the save as it is now, this time
+        }
+        return now.clone();
+    }
+
     Bitmap sprite(int type, boolean on) {
         return type >= 0 && type < TYPES ? sprites[type][on ? 1 : 0] : null;
     }

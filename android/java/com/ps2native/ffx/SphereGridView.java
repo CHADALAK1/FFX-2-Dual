@@ -2,6 +2,7 @@ package com.ps2native.ffx;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.BlendMode;
 import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -80,19 +81,30 @@ final class SphereGridView extends View {
     private final Rect tileSrc = new Rect();
     private final RectF dst = new RectF();
     private Bitmap[] roundPortraits = new Bitmap[7];
-    private static final int EFFECT_MS = 900, MOVE_MS = 650;
+    private static final int MOVE_MS = 900;
     private static final int ACTIVATED = Color.rgb(176, 112, 238);
     /** A flash on a node: activated (purple), changed (gold) or cleared (pale). */
     private static final class Effect {
-        final int node, colour;
+        final int node, colour, ms;
         final long start;
+        final boolean big;
 
-        Effect(int node, int colour, long start) {
+        Effect(int node, int colour, long start, boolean big) {
             this.node = node;
             this.colour = colour;
             this.start = start;
+            this.big = big;
+            ms = big ? 1900 : 1100;
         }
     }
+    private byte[] travelled = new byte[0];  // per link, the characters who have been along it (the save's link bytes)
+    private Bitmap halo;                     // the activated nodes' soft light, drawn once
+    private final Paint tint = new Paint(Paint.ANTI_ALIAS_FLAG), fx = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private byte[] baseTypes;  // what the full-grid picture shows (GridArt.baseTypes)
+    // the camera gliding to where a character went
+    private float panFromX, panFromY, panToX, panToY;
+    private long panStart = -1;
+    private static final int PAN_MS = 800;
     private final ArrayList<Effect> effects = new ArrayList<>();
     private final int[] moveFrom = {-1, -1, -1, -1, -1, -1, -1};
     private final long[] moveStart = new long[7];
@@ -173,6 +185,17 @@ final class SphereGridView extends View {
     void setWho(int w) {
         who = w;
         if (count > 0 && positions[w] < count) centreOn(positions[w]);
+        invalidate();
+    }
+
+    /** The camera glides to `node` (after a move), instead of jumping there. */
+    void glideTo(int node) {
+        if (getWidth() == 0 || node < 0 || node >= count) return;
+        panFromX = offX;
+        panFromY = offY;
+        panToX = getWidth() / 2f - nodeX[node] * scale;
+        panToY = getHeight() / 2f - nodeY[node] * scale;
+        panStart = SystemClock.uptimeMillis();
         invalidate();
     }
 
@@ -358,13 +381,18 @@ final class SphereGridView extends View {
             final long now = SystemClock.uptimeMillis();
             for (int i = 0; i < count; ++i) {
                 int gained = act[i] & ~activated[i] & 0x7F, lost = activated[i] & ~act[i] & 0x7F;
-                if (gained != 0) effects.add(new Effect(i, ACTIVATED, now));
-                else if (t[i] != types[i]) effects.add(new Effect(i, t[i] == 1 ? Color.rgb(200, 210, 230) : Color.rgb(250, 210, 110), now));
-                else if (lost != 0) effects.add(new Effect(i, Color.rgb(200, 210, 230), now));
+                if (gained != 0) effects.add(new Effect(i, ACTIVATED, now, true));
+                else if (t[i] != types[i]) effects.add(new Effect(i, t[i] == 1 ? Color.rgb(205, 220, 245) : Color.rgb(255, 205, 90), now, true));
+                else if (lost != 0) effects.add(new Effect(i, Color.rgb(205, 220, 245), now, false));
             }
         }
         types = t;
         activated = act;
+        byte[] l = linkA == null ? new byte[0] : DualActivity.nativePeekBytes(SphereActions.LINKS, linkA.length);
+        if (!java.util.Arrays.equals(l, travelled)) {
+            travelled = l;
+            changed = true;
+        }
         if (changed) invalidate();
     }
 
@@ -459,6 +487,18 @@ final class SphereGridView extends View {
             roundPortraits = new Bitmap[7];
         }
         boolean animating = picked >= 0;
+        if (panStart >= 0) {  // the camera gliding
+            float m = Math.min(1f, (now - panStart) / (float) PAN_MS), e = m * m * (3 - 2 * m);
+            offX = panFromX + (panToX - panFromX) * e;
+            offY = panFromY + (panToY - panFromY) * e;
+            if (m >= 1f) panStart = -1;
+            else animating = true;
+        }
+        if (art != null && art.backgroundFixed() && baseTypes == null && types.length == count && FfxMenu.joined(0)) {
+            int set = 0;
+            for (byte b : types) if (b != 0) ++set;
+            if (set > 100) baseTypes = art.baseTypes(types);  // a save is loaded
+        }
 
         // the game's own background, where it has been copied: the small picture of all of it when zoomed out, the tiles closer in
         if (art != null && scale < 0.6f) {
@@ -490,6 +530,15 @@ final class SphereGridView extends View {
             }
         }
 
+        // the way this character has come: the links they have been along, in violet light
+        final int whoBit = 1 << who;
+        for (int pass = 0; pass < 2; ++pass) {
+            line.setColor(pass == 0 ? Color.argb(110, 170, 100, 255) : Color.argb(235, 232, 210, 255));
+            line.setStrokeWidth(pass == 0 ? Math.max(5f, 8f * scale) : Math.max(1.5f, 2.2f * scale));
+            for (int i = 0; i < linkA.length && i < travelled.length; ++i)
+                if ((travelled[i] & whoBit) != 0) drawLinkBetweenRims(c, i, GridArt.ICON_RADIUS * scale * 0.8f);
+        }
+
         // nodes: the game's icon when copied, else a steel disc with the node's symbol; activated ones glow
         final float r = GridArt.ICON_RADIUS * scale;
         label.setTextSize(Math.max(9f, 13f * scale));
@@ -499,26 +548,28 @@ final class SphereGridView extends View {
             if (x < -r || y < -r || x > getWidth() + r || y > getHeight() + r) continue;
             int t = type(i);
             boolean on = (activatedBits(i) & bit) != 0;
-            if (art != null && art.backgroundFixed() && i < covered.length && covered[i]) {
+            if (art != null && art.backgroundFixed() && i < covered.length && covered[i]
+                    && (baseTypes == null || i >= baseTypes.length || (baseTypes[i] & 0xFF) == t)) {
                 // the player's full-grid picture already shows every node's icon: only an activated one gets the game's purple
-                if (on) {
-                    drawGlow(c, x, y, r * 0.98f, ACTIVATED, 230);
-                    fill.setColor(Color.argb(110, 150, 80, 230));
-                    c.drawCircle(x, y, r * 0.78f, fill);
-                }
+                if (on) drawActivated(c, x, y, r, 1f);
                 continue;
+            }
+            if (art != null && art.backgroundFixed()) {  // filled or cleared since: the picture shows what was there
+                fill.setColor(Color.rgb(18, 20, 30));
+                c.drawCircle(x, y, r * 0.9f, fill);
             }
             Bitmap b = icon(t, on);
             if (b != null) {
                 dst.set(x - r, y - r, x + r, y + r);
                 c.drawBitmap(b, null, dst, bitmapPaint);
+                if (on && art.backgroundFixed()) drawActivated(c, x, y, r, 1f);
                 continue;
             }
             Bitmap other = icon(t, !on);
-            if (other != null) {  // the other state's icon, and the glow drawn here
+            if (other != null) {  // the other state's icon, and the activated light drawn here
                 dst.set(x - r, y - r, x + r, y + r);
                 c.drawBitmap(other, null, dst, bitmapPaint);
-                if (on) drawGlow(c, x, y, r * 0.95f, ACTIVATED, 150);
+                if (on) drawActivated(c, x, y, r, 1f);
                 else {
                     fill.setColor(Color.argb(120, 10, 12, 20));
                     c.drawCircle(x, y, r * 0.8f, fill);
@@ -528,32 +579,27 @@ final class SphereGridView extends View {
             drawDisc(c, x, y, r * 0.82f, t, on);
         }
 
-        // effects: a ring that spreads and fades, and a flash, where something changed
+        // effects where something changed: a flash, rings that spread, sparks, and for the big ones a column of light
         for (int e = effects.size() - 1; e >= 0; --e) {
             Effect f = effects.get(e);
-            float k = (now - f.start) / (float) EFFECT_MS;
+            float k = (now - f.start) / (float) f.ms;
             if (k >= 1f || f.node >= count) {
                 effects.remove(e);
                 continue;
             }
             animating = true;
-            float x = sx(nodeX[f.node]), y = sy(nodeY[f.node]);
-            float ease = 1f - (1f - k) * (1f - k);
-            drawGlow(c, x, y, r * (1f + 1.6f * ease), f.colour, (int) (230 * (1f - k)));
-            fill.setShader(new RadialGradient(x, y, r * 1.4f, new int[]{Color.argb((int) (200 * (1f - k)), 255, 255, 255), 0}, null,
-                    Shader.TileMode.CLAMP));
-            c.drawCircle(x, y, r * 1.4f, fill);
-            fill.setShader(null);
+            drawBurst(c, sx(nodeX[f.node]), sy(nodeY[f.node]), r, k, f.colour, f.big, f.node);
         }
 
         // the picked node: the game's cursor, a white ring with a blue glow that breathes
         if (picked >= 0 && picked < count) {
             float x = sx(nodeX[picked]), y = sy(nodeY[picked]);
-            float breathe = 0.5f + 0.5f * (float) Math.sin(now / 260.0);
-            drawGlow(c, x, y, r * 1.18f, Color.rgb(110, 170, 255), (int) (120 + 100 * breathe));
+            float breathe = 0.5f + 0.5f * (float) Math.sin(now / 240.0);
+            drawGlow(c, x, y, r * (1.25f + 0.12f * breathe), Color.rgb(100, 165, 255), (int) (150 + 105 * breathe));
+            drawGlow(c, x, y, r * (1.6f + 0.25f * breathe), Color.rgb(80, 140, 255), (int) (60 + 60 * breathe));
             ring.setColor(Color.WHITE);
-            ring.setStrokeWidth(Math.max(2f, 2.4f * scale));
-            c.drawCircle(x, y, r * 1.18f, ring);
+            ring.setStrokeWidth(Math.max(2.5f, 3f * scale));
+            c.drawCircle(x, y, r * (1.2f + 0.06f * breathe), ring);
         }
 
         // where everyone stands: the game's name tag (an amber banner) with their portrait, the chosen one last (on top)
@@ -564,19 +610,48 @@ final class SphereGridView extends View {
                 float x = sx(nodeX[positions[k]]), y = sy(nodeY[positions[k]]);
                 if (moveFrom[k] >= 0) {
                     float m = (now - moveStart[k]) / (float) MOVE_MS;
-                    if (m >= 1f) moveFrom[k] = -1;
-                    else {
+                    if (m >= 1f) {
+                        effects.add(new Effect(positions[k], CHARACTER_COLOURS[k], now, false));  // arrived
+                        moveFrom[k] = -1;
+                        animating = true;
+                    } else {
                         animating = true;
                         float e = m * m * (3 - 2 * m);
-                        float fx = sx(nodeX[moveFrom[k]]), fy = sy(nodeY[moveFrom[k]]);
-                        x = fx + (x - fx) * e;
-                        y = fy + (y - fy) * e;
-                        drawGlow(c, x, y, r * 0.7f, SphereGridView.CHARACTER_COLOURS[k], 200);
+                        float fx = sx(nodeX[moveFrom[k]]), fy = sy(nodeY[moveFrom[k]]), tx = x, ty = y;
+                        x = fx + (tx - fx) * e;
+                        y = fy + (ty - fy) * e;
+                        drawTrail(c, fx, fy, x, y, r, CHARACTER_COLOURS[k], m);
                     }
                 }
                 drawTag(c, k, x, y, r);
             }
         if (animating) postInvalidateOnAnimation();
+    }
+
+    /** A link drawn from one node's rim to the other's (straight links shortened at both ends, arcs by the same length). */
+    private void drawLinkBetweenRims(Canvas c, int i, float rim) {
+        int a = linkA[i], b = linkB[i], arc = linkArc[i];
+        float x1 = sx(nodeX[a]), y1 = sy(nodeY[a]), x2 = sx(nodeX[b]), y2 = sy(nodeY[b]);
+        if (arc < 0 || arc >= count) {
+            float dx = x2 - x1, dy = y2 - y1, len = (float) Math.hypot(dx, dy);
+            if (len <= 2 * rim) return;
+            float ux = dx / len * rim, uy = dy / len * rim;
+            c.drawLine(x1 + ux, y1 + uy, x2 - ux, y2 - uy, line);
+            return;
+        }
+        float ox = sx(nodeX[arc]), oy = sy(nodeY[arc]);
+        double a1 = Math.atan2(y1 - oy, x1 - ox), a2 = Math.atan2(y2 - oy, x2 - ox);
+        double sweep = a2 - a1;
+        while (sweep > Math.PI) sweep -= 2 * Math.PI;
+        while (sweep < -Math.PI) sweep += 2 * Math.PI;
+        float rad = (float) Math.hypot(x1 - ox, y1 - oy);
+        if (rad < 1) return;
+        double cut = rim / rad * Math.signum(sweep);
+        if (Math.abs(sweep) <= 2 * Math.abs(cut)) return;
+        oval.set(ox - rad, oy - rad, ox + rad, oy + rad);
+        path.reset();
+        path.arcTo(oval, (float) Math.toDegrees(a1 + cut), (float) Math.toDegrees(sweep - 2 * cut), true);
+        c.drawPath(path, line);
     }
 
     private void drawLink(Canvas c, int i) {
@@ -596,6 +671,100 @@ final class SphereGridView extends View {
         path.reset();
         path.arcTo(oval, (float) Math.toDegrees(a1), (float) Math.toDegrees(sweep), true);
         c.drawPath(path, line);
+    }
+
+    /** An activated node: a violet halo around it, its icon lit violet (screen blend, so the symbol shows through) and a bright rim.
+     *  `grow` scales it (the pop when it is activated). */
+    private void drawActivated(Canvas c, float x, float y, float r, float grow) {
+        if (halo == null) {
+            final int n = 128;
+            halo = Bitmap.createBitmap(n, n, Bitmap.Config.ARGB_8888);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setShader(new RadialGradient(n / 2f, n / 2f, n / 2f, new int[]{Color.argb(0, 190, 120, 255), Color.argb(200, 190, 120, 255),
+                    Color.argb(90, 160, 90, 255), 0}, new float[]{0.38f, 0.5f, 0.68f, 1f}, Shader.TileMode.CLAMP));
+            new Canvas(halo).drawCircle(n / 2f, n / 2f, n / 2f, p);
+        }
+        final float h = r * 1.9f * grow;
+        dst.set(x - h, y - h, x + h, y + h);
+        c.drawBitmap(halo, null, dst, bitmapPaint);
+        tint.setBlendMode(BlendMode.SCREEN);
+        tint.setColor(Color.rgb(125, 55, 215));
+        c.drawCircle(x, y, r * 0.8f * grow, tint);
+        ring.setStrokeWidth(Math.max(2f, r * 0.13f));
+        ring.setColor(Color.rgb(232, 204, 255));
+        c.drawCircle(x, y, r * 0.84f * grow, ring);
+    }
+
+    /** k from 0 to 1: a flash, two rings spreading out, sparks flying off; big ones also pop the node and send up light. */
+    private void drawBurst(Canvas c, float x, float y, float r, float k, int colour, boolean big, int seed) {
+        final float ease = 1f - (1f - k) * (1f - k) * (1f - k), fade = 1f - k;
+        final int cr = Color.red(colour), cg = Color.green(colour), cb = Color.blue(colour);
+        // the flash
+        float fr = r * (1.5f + (big ? 3.2f : 2.0f) * ease);
+        fx.setShader(new RadialGradient(x, y, fr, new int[]{Color.argb((int) (255 * fade * fade), 255, 255, 255),
+                Color.argb((int) (200 * fade), cr, cg, cb), 0}, new float[]{0f, 0.4f, 1f}, Shader.TileMode.CLAMP));
+        c.drawCircle(x, y, fr, fx);
+        fx.setShader(null);
+        // a column of light going up
+        if (big && k < 0.9f) {
+            float colH = r * 9f * ease, colW = r * (1.4f - 0.6f * k);
+            fx.setShader(new LinearGradient(0, y, 0, y - colH, new int[]{Color.argb((int) (230 * fade), 255, 255, 255),
+                    Color.argb((int) (170 * fade), cr, cg, cb), 0}, new float[]{0f, 0.3f, 1f}, Shader.TileMode.CLAMP));
+            c.drawRect(x - colW / 2, y - colH, x + colW / 2, y, fx);
+            fx.setShader(new LinearGradient(0, y, 0, y - colH, Color.argb((int) (255 * fade), 255, 255, 255), 0, Shader.TileMode.CLAMP));
+            c.drawRect(x - colW / 6, y - colH, x + colW / 6, y, fx);  // a bright core
+            fx.setShader(null);
+        }
+        // the rings
+        drawGlow(c, x, y, r * (1f + (big ? 3.4f : 2.2f) * ease), colour, (int) (255 * fade));
+        drawGlow(c, x, y, r * (1f + (big ? 2.2f : 1.4f) * ease), colour, (int) (200 * fade));
+        float k2 = Math.max(0f, (k - 0.18f) / 0.82f), e2 = 1f - (1f - k2) * (1f - k2);
+        if (k2 > 0) {
+            ring.setStrokeWidth(Math.max(2f, r * 0.16f * (1f - k2)));
+            ring.setColor(Color.argb((int) (240 * (1f - k2)), 255, 255, 255));
+            c.drawCircle(x, y, r * (1f + (big ? 2.6f : 1.6f) * e2), ring);
+        }
+        // sparks
+        final int n = big ? 22 : 12;
+        for (int j = 0; j < n; ++j) {
+            double a = j * 2 * Math.PI / n + (seed % 7) * 0.37 + (j % 3) * 0.15;
+            float reach = r * (0.9f + (big ? 4.6f : 2.8f) * ease * (0.7f + 0.3f * ((j * 7 + seed) % 5) / 4f));
+            float px = x + (float) Math.cos(a) * reach, py = y + (float) Math.sin(a) * reach - (big ? r * 0.6f * k * k : 0);
+            float size = Math.max(1.5f, r * 0.22f * fade);
+            fill.setColor(Color.argb((int) (110 * fade), cr, cg, cb));
+            c.drawCircle(px, py, size * 2.4f, fill);
+            fill.setColor(j % 2 == 0 ? Color.argb((int) (255 * fade), 255, 255, 255) : Color.argb((int) (255 * fade), cr, cg, cb));
+            c.drawCircle(px, py, size, fill);
+        }
+        // the node pops
+        if (big && colour == ACTIVATED) drawActivated(c, x, y, r, 1f + 0.45f * (float) Math.sin(Math.PI * Math.min(1f, k * 2.2f)));
+    }
+
+    /** A character on their way: a fading line of light from where they set out, sparkles behind, a glow where they are. */
+    private void drawTrail(Canvas c, float fx, float fy, float x, float y, float r, int colour, float m) {
+        final int cr = Color.red(colour), cg = Color.green(colour), cb = Color.blue(colour);
+        line.setShader(new LinearGradient(fx, fy, x, y, Color.argb(0, cr, cg, cb), Color.argb(150, cr, cg, cb), Shader.TileMode.CLAMP));
+        line.setStrokeWidth(Math.max(10f, r * 1.3f));
+        c.drawLine(fx, fy, x, y, line);
+        line.setShader(new LinearGradient(fx, fy, x, y, Color.argb(0, cr, cg, cb), Color.argb(240, cr, cg, cb), Shader.TileMode.CLAMP));
+        line.setStrokeWidth(Math.max(5f, r * 0.55f));
+        c.drawLine(fx, fy, x, y, line);
+        line.setShader(new LinearGradient(fx, fy, x, y, 0, Color.argb(255, 255, 255, 255), Shader.TileMode.CLAMP));
+        line.setStrokeWidth(Math.max(1.5f, r * 0.14f));
+        c.drawLine(fx, fy, x, y, line);
+        line.setShader(null);
+        for (int j = 1; j <= 5; ++j) {  // sparkles left behind
+            float t = Math.max(0f, 1f - j * 0.12f);
+            float px = fx + (x - fx) * t + (float) Math.sin((m * 20 + j) * 2.1) * r * 0.3f;
+            float py = fy + (y - fy) * t + (float) Math.cos((m * 20 + j) * 1.7) * r * 0.3f;
+            fill.setColor(Color.argb((int) (220 * (1f - j / 6f)), 255, 255, 255));
+            c.drawCircle(px, py, Math.max(1.5f, r * 0.12f * (1f - j / 7f)), fill);
+        }
+        drawGlow(c, x, y, r * 1.1f, colour, 240);
+        this.fx.setShader(new RadialGradient(x, y, r * 1.3f, new int[]{Color.argb(240, 255, 255, 255), Color.argb(120, cr, cg, cb), 0},
+                new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
+        c.drawCircle(x, y, r * 1.3f, this.fx);
+        this.fx.setShader(null);
     }
 
     /** A soft ring of light. */

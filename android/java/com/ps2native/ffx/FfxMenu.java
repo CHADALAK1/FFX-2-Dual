@@ -945,7 +945,7 @@ final class FfxMenu extends FrameLayout {
             post(() -> {
                 busy = false;
                 sphereGrid.refreshLive();
-                if (!activate) sphereGrid.setWho(who);
+                if (!activate) sphereGrid.glideTo(sphereGrid.position(who));
                 help.setText(text);
                 updateSphereButtons(sphereGrid.picked());
             });
@@ -1054,7 +1054,7 @@ final class FfxMenu extends FrameLayout {
             post(() -> {
                 busy = false;
                 sphereGrid.refreshLive();
-                if (sphere >= SphereActions.RETURN) sphereGrid.setWho(who);
+                if (sphere >= SphereActions.RETURN) sphereGrid.glideTo(sphereGrid.position(who));
                 help.setText(text);
                 updateSphereButtons(sphereGrid.picked());
             });
