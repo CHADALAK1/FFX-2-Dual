@@ -6243,7 +6243,8 @@ bool g_routed = false;                     // where the last picture went
 
 void release_surface() {
     if (g_surface) {
-        wgpuSurfaceUnconfigure(g_surface);
+        // no wgpuSurfaceUnconfigure: the window is usually gone by now (Android took the second screen's surface away) and wgpu
+        // treats any call on that surface as a fatal error; releasing it drops its swap chain as well
         wgpuSurfaceRelease(g_surface);
         g_surface = nullptr;
     }
@@ -6523,7 +6524,13 @@ bool present(const DisplaySource &src) {
         if (st.texture) wgpuTextureRelease(st.texture);
         submit();  // the chip still gets the work; only the screen misses this picture
         g_same.valid = false;  // the screen does not show this picture: the next one is presented even if it looks the same
-        if (reconfigure) configure_surface();
+        // The second screen's surface lost (Android took that display's window away): let it go instead of making its swap chain
+        // again on a window that no longer exists (a fatal error in wgpu); it comes back when the activity hands over a new one.
+        if (reconfigure && swap.on) {
+            post::drain();  // no present to it may still be in flight
+            second::release_surface();
+        }
+        else if (reconfigure) configure_surface();
         return true;
     }
     WGPUTextureView target = wgpuTextureCreateView(st.texture, nullptr);
