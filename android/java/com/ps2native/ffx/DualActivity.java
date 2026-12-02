@@ -436,9 +436,23 @@ public class DualActivity extends SDLActivity {
             super(context, display);
         }
 
+        // should a key or stick event still reach this screen, it belongs to the game
+        @Override
+        public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+            return DualActivity.this.dispatchKeyEvent(event);
+        }
+
+        @Override
+        public boolean dispatchGenericMotionEvent(MotionEvent event) {
+            return DualActivity.this.dispatchGenericMotionEvent(event);
+        }
+
         @Override
         protected void onCreate(Bundle savedInstanceState) {
             super.onCreate(savedInstanceState);
+            // touch only: a touch here would otherwise give this window the key focus, and the controller's buttons would come here
+            // (Android then marks the first button with its grey focus highlight) instead of to the game
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
             FrameLayout root = new FrameLayout(getContext());
             root.setBackgroundColor(Color.BLACK);
 
