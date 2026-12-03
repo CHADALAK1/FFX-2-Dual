@@ -123,6 +123,11 @@ WGPUQuerySet g_queries = nullptr;
 WGPUBuffer g_query_resolve = nullptr, g_query_read = nullptr;
 bool g_query_pending = false, g_query_ready = false;
 std::uint64_t g_measured_ns = 0, g_measured = 0, g_total_passes = 0;
+// A GPU timestamp counts ticks of the chip's own clock: 1 ns on most desktop chips, 52.08 ns on Adreno (a 19.2 MHz counter), where
+// the raw counts made every time 52 times too short (GPU 2 % while the chip was full). wgpuQueueGetTimestampPeriod gives the tick;
+// the browser's WebGPU gives nanoseconds already.
+double g_tick_ns = 1.0;
+std::uint64_t ticks_ns(std::uint64_t ticks) { return static_cast<std::uint64_t>(static_cast<double>(ticks) * g_tick_ns); }
 WGPUDevice g_device = nullptr;
 WGPUQueue g_queue = nullptr;
 WGPUBuffer g_vram = nullptr, g_tables = nullptr, g_params = nullptr, g_data = nullptr, g_clut = nullptr, g_scratch = nullptr, g_readback = nullptr, g_decoded = nullptr;
@@ -3577,14 +3582,14 @@ void profile_submit(WGPUTextureView present_view) {
         for (std::uint32_t i = 0; t && i < n; ++i) {
             while (info < g_command_info.size() && g_command_info[info].index < i) ++info;
             std::fprintf(g_profile_out, "%llu %u %s %llu %u %u", static_cast<unsigned long long>(frame_count()), i, kEntryPoints[g_commands[i].pipeline],
-                         static_cast<unsigned long long>(t[i * 2 + 1] > t[i * 2] ? t[i * 2 + 1] - t[i * 2] : 0), g_commands[i].x, g_commands[i].y);
+                         static_cast<unsigned long long>(t[i * 2 + 1] > t[i * 2] ? ticks_ns(t[i * 2 + 1] - t[i * 2]) : 0), g_commands[i].x, g_commands[i].y);
             if (info < g_command_info.size() && g_command_info[info].index == i)
                 for (std::uint32_t v : g_command_info[info].values) std::fprintf(g_profile_out, " %u", v);
             std::fprintf(g_profile_out, "\n");
         }
         if (t && timed > n)
             std::fprintf(g_profile_out, "%llu %u present %llu %u %u %u %u %u %u\n", static_cast<unsigned long long>(frame_count()), n,
-                         static_cast<unsigned long long>(t[n * 2 + 1] > t[n * 2] ? t[n * 2 + 1] - t[n * 2] : 0), g_surface_width, g_surface_height, post::g_blit[0],
+                         static_cast<unsigned long long>(t[n * 2 + 1] > t[n * 2] ? ticks_ns(t[n * 2 + 1] - t[n * 2]) : 0), g_surface_width, g_surface_height, post::g_blit[0],
                          post::g_blit[1], post::g_blit[4], post::g_blit[7]);  // window size, picture size, blend of two fields, look
         wgpuBufferUnmap(g_profile_read);
     }
@@ -3663,7 +3668,7 @@ void submit(WGPUTextureView present_view = nullptr) {
             std::uint64_t t[2];
             std::memcpy(t, mapped, sizeof t);
             if (t[1] > t[0]) {
-                g_measured_ns += t[1] - t[0];
+                g_measured_ns += ticks_ns(t[1] - t[0]);
                 ++g_measured;
             }
         }
@@ -4863,6 +4868,13 @@ bool init(Mode m) {
     else if (order.size() > 1) std::fprintf(stderr, "[gpu] graphics API: %s (%s could not be used, see above)\n", chosen->name, order[0].name);
     if (g_dx12_compiler) std::fprintf(stderr, "[gpu] Direct3D 12 shader compiler: %s (PS2_DX12_COMPILER=fxc|dxc picks)\n", g_dx12_compiler);
     g_queue = wgpuDeviceGetQueue(g_device);
+#ifndef __EMSCRIPTEN__
+    if (g_timestamps) {
+        const float tick = wgpuQueueGetTimestampPeriod(g_queue);
+        if (tick > 0.0f) g_tick_ns = tick;
+        if (tick != 1.0f) std::fprintf(stderr, "[gpu] timestamps tick every %.2f ns\n", static_cast<double>(tick));
+    }
+#endif
 
     if (const std::string spec = os::env("PS2_GPU_PROFILE"); !spec.empty()) {
         char path[512] = {};
