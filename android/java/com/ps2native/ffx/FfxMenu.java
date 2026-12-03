@@ -144,7 +144,9 @@ final class FfxMenu extends FrameLayout {
     }
 
     private final Host host;
-    private final TextView help, time, gil, place, placeLabel;
+    private final TextView help, time, gil, place, placeLabel, speed;
+    private final float[] speedNow = new float[6];
+    private int lastSlowTick = -100, slowLines;
     private String[] placeNames;
     private int placeSearchTick = -100;
     private final FrameLayout body;
@@ -522,6 +524,11 @@ final class FfxMenu extends FrameLayout {
         time = text("-", 21, TEXT, true);
         time.setPadding(16, 0, 0, 0);
         footer.addView(time);
+        // the game's speed: emulated frames a second (60 is full speed); a tap shows what the device spends it on
+        speed = text("", 18, TEXT, true);
+        speed.setPadding(32, 0, 0, 0);
+        speed.setOnClickListener(v -> showSpeedDetails());
+        footer.addView(speed);
         placeLabel = text("Location", 14, GOLD, true);
         placeLabel.setPadding(40, 0, 0, 0);
         placeLabel.setVisibility(View.INVISIBLE);
@@ -1542,6 +1549,41 @@ final class FfxMenu extends FrameLayout {
         if (name != null && (name.isEmpty() || name.equals("None"))) name = null;
         placeLabel.setVisibility(name == null ? View.INVISIBLE : View.VISIBLE);
         place.setText(name == null ? "" : name);
+    }
+
+    /**
+     * The bottom bar's speed (emulated frames a second: 60 is full speed, gold below 57, red below 45). Every 2 s of play below 55, a
+     * line goes to slow_spots.txt in the files folder: the play time, the place, the speed and what the device spent it on, so the
+     * slow spots can be found again and profiled.
+     */
+    private void refreshSpeed() {
+        DualActivity.nativeSpeed(speedNow);
+        final float fps = speedNow[0];
+        if (fps <= 0) {
+            speed.setText("");
+            return;
+        }
+        speed.setText(String.format(java.util.Locale.US, "%.0f fps", fps));
+        speed.setTextColor(fps >= 57 ? TEXT : fps >= 45 ? GOLD : KO_COL);
+        if (fps >= 55 || ticks - lastSlowTick < 20 || slowLines >= 5000) return;
+        lastSlowTick = ticks;
+        ++slowLines;
+        final int seconds = DualActivity.peek1(PLAY_SECONDS, 4);
+        final String line = String.format(java.util.Locale.US, "%d:%02d:%02d\t%s%s\t%.1f fps\tCPU %.0f%%\tGPU %.0f%%\tinterpreted EE %.0f/s\tVU1 %.0f/s\n",
+                seconds / 3600, seconds / 60 % 60, seconds % 60, place.getText().length() > 0 ? place.getText() : "?", inBattle ? " (battle)" : "",
+                fps, speedNow[2], speedNow[3], speedNow[4], speedNow[5]);
+        try (java.io.FileWriter w = new java.io.FileWriter(new java.io.File(getContext().getExternalFilesDir(null), "slow_spots.txt"), true)) {
+            w.write(line);
+        } catch (java.io.IOException ignored) {
+        }
+    }
+
+    /** A tap on the speed: what the device spends the time on, in the help line. */
+    private void showSpeedDetails() {
+        gameSound(SOUND_SELECT);
+        DualActivity.nativeSpeed(speedNow);
+        help.setText(String.format(java.util.Locale.US, "%.0f of 60 fps. CPU %.0f%%, GPU %.0f%%. Interpreted/s: EE %.0f, VU1 %.0f",
+                speedNow[0], speedNow[2], speedNow[3], speedNow[4], speedNow[5]));
     }
 
     /** The modes' descriptions ("Warrior", "-", "Charges when ...", "-" per mode): part of the game's menu text, always in memory. */
@@ -2569,6 +2611,7 @@ final class FfxMenu extends FrameLayout {
         time.setText(String.format("%d:%02d", seconds / 3600, seconds / 60 % 60));
         gil.setText(String.valueOf(DualActivity.peek1(GIL, 4) & 0xFFFFFFFFL));
         if (ticks % 10 == 1) refreshPlace();
+        if (ticks % 5 == 0) refreshSpeed();
 
         if (page == CMD_STATUS) {
             int o = statusChar * CHAR_SIZE;

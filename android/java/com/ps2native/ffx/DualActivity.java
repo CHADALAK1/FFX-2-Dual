@@ -59,6 +59,8 @@ public class DualActivity extends SDLActivity {
     static native long nativeGuestResult(int id);
     static native void nativePoke(int addr, int size, int value);
     static native void nativeSecondCrop(boolean on, float x, float y, float w, float h, float top, float height);
+    /** The speed of the last second: frames/s (60 is full speed), pictures/s, CPU %, GPU %, interpreted EE instructions/s and VU1 programs/s. */
+    static native void nativeSpeed(float[] out);
 
     /** One quick press for the game, as a tap of a real controller: held two frames' worth, then a short gap. */
     static void press(int mask) throws InterruptedException {

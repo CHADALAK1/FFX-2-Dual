@@ -1536,6 +1536,12 @@ double resident_mb() {
 #endif
 }
 
+// The speed of the last second, for a host that shows it itself (the Android app: no title bar). See speed_now.
+struct SpeedNow {
+    std::atomic<float> frames{0}, pictures{0}, cpu{0}, gpu{0}, ee_interpreted{0}, vu1_interpreted{0};
+};
+SpeedNow g_speed_now;
+
 void show_speed() {
     static std::uint64_t start = 0, frames = 0;
     static double cpu_start = 0.0, gpu_start = 0.0;
@@ -1562,10 +1568,48 @@ void show_speed() {
                   (cpu - cpu_start) / seconds * 100.0, (gpu - gpu_start) / (seconds * 10.0), resident_mb(), queued, stretched);
     g_speed_title = title;
     refresh_title();
+    g_speed_now.pictures.store(static_cast<float>(static_cast<double>(frames) / seconds), std::memory_order_relaxed);
+    g_speed_now.gpu.store(static_cast<float>((gpu - gpu_start) / (seconds * 10.0)), std::memory_order_relaxed);
     start = now;
     frames = 0;
     cpu_start = cpu;
     gpu_start = gpu;
+}
+
+// Once a frame on the emulation thread (the interpreter's count is that thread's own): the numbers of the last second for speed_now.
+void sample_speed() {
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point start;
+    static std::uint64_t frames = 0, ee = 0, vu1 = 0;
+    static double cpu = 0.0;
+    const Clock::time_point now = Clock::now();
+    const std::uint64_t frames_now = ps2::frames_run(), ee_now = ps2::ee_interpreted_instructions(), vu1_now = ps2::vu1_interpreted_calls();
+    const double cpu_now = process_cpu_seconds();
+    const double seconds = std::chrono::duration<double>(now - start).count();
+    if (start != Clock::time_point{} && seconds < 1.0) return;
+    if (start != Clock::time_point{}) {
+        const double rate = static_cast<double>(frames_now - frames) / seconds, busy = (cpu_now - cpu) / seconds * 100.0;
+        const double ee_rate = static_cast<double>(ee_now - ee) / seconds, vu1_rate = static_cast<double>(vu1_now - vu1) / seconds;
+        g_speed_now.frames.store(static_cast<float>(rate), std::memory_order_relaxed);
+        g_speed_now.cpu.store(static_cast<float>(busy), std::memory_order_relaxed);
+        g_speed_now.ee_interpreted.store(static_cast<float>(ee_rate), std::memory_order_relaxed);
+        g_speed_now.vu1_interpreted.store(static_cast<float>(vu1_rate), std::memory_order_relaxed);
+#ifdef __ANDROID__
+        // There is no title bar to show it in, and the log is all a tester sends: each second below full speed, and what the slow
+        // interpreters did in it (a scene that is slow with both at 0 is slow in translated code, the vector units or the GPU).
+        static int told = 0;
+        if (rate < 57.0 && told < 3000) {
+            ++told;
+            std::fprintf(stderr, "[speed] frame %llu: %.1f frames/s, CPU %.0f%%, GPU %.0f%%, interpreted: %.0f EE instructions/s, %.0f VU1 programs/s\n",
+                         static_cast<unsigned long long>(frames_now), rate, busy, static_cast<double>(g_speed_now.gpu.load(std::memory_order_relaxed)), ee_rate, vu1_rate);
+        }
+#endif
+    }
+    start = now;
+    frames = frames_now;
+    ee = ee_now;
+    vu1 = vu1_now;
+    cpu = cpu_now;
 }
 
 // PS2_PRESENT_LOG=1: once a second, how long the emulation thread waited per frame for the window thread (post_present: the
@@ -1631,6 +1675,7 @@ FrameLog &frame_log() {  // made on first use, so switches.txt can set PS2_FRAME
 
 void on_vblank() {
     show_speed();
+    sample_speed();
     poll();
     present();
     pace();
@@ -1843,6 +1888,15 @@ void finish_audio() {
 }
 
 void poll_input() { poll(); }
+
+void speed_now(float out[6]) {
+    out[0] = g_speed_now.frames.load(std::memory_order_relaxed);
+    out[1] = g_speed_now.pictures.load(std::memory_order_relaxed);
+    out[2] = g_speed_now.cpu.load(std::memory_order_relaxed);
+    out[3] = g_speed_now.gpu.load(std::memory_order_relaxed);
+    out[4] = g_speed_now.ee_interpreted.load(std::memory_order_relaxed);
+    out[5] = g_speed_now.vu1_interpreted.load(std::memory_order_relaxed);
+}
 
 bool open_window(bool fullscreen) {
     const std::string script = ps2::os::env("PS2_PAD_SCRIPT"), pad_log = ps2::os::env("PS2_PAD_LOG"), no_beep = ps2::os::env("PS2_NO_BEEP");
@@ -2086,6 +2140,7 @@ int run_window(const std::function<int()> &emulate) {
         return result;
     }
     ps2::g_options.on_vblank = [] {
+        sample_speed();
         const auto t0 = WaitLog::Clock::now();
         ps2::post_present();
         const auto t1 = WaitLog::Clock::now();

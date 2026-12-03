@@ -10,6 +10,7 @@
 
 #include "ps2/memory.hpp"
 #include "ps2/system.hpp"
+#include "window.hpp"
 
 #include <android/log.h>
 #include <android/native_window.h>
@@ -165,6 +166,14 @@ JNIEXPORT jlong JNICALL Java_com_ps2native_ffx_DualActivity_nativeGuestResult(JN
 
 // Off: the game's menu stays on the main screen even when the rule says it is open.
 JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeRouteMenu(JNIEnv *, jclass, jboolean on) { g_route_enabled.store(on == JNI_TRUE); }
+
+// The speed of the last second into out[6] (host/window.hpp, speed_now): frames a second, pictures a second, CPU %, GPU %, EE
+// instructions and VU1 programs the interpreters ran a second.
+JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeSpeed(JNIEnv *env, jclass, jfloatArray out) {
+    float values[6];
+    speed_now(values);
+    env->SetFloatArrayRegion(out, 0, std::min<jsize>(6, env->GetArrayLength(out)), values);
+}
 
 }  // extern "C"
 

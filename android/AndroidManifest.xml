@@ -24,6 +24,8 @@
         android:appCategory="game"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
         <meta-data android:name="SDL_ENV.SDL_ACCELEROMETER_AS_JOYSTICK" android:value="0" />
+        <!-- simpleperf from adb shell may sample the game (its record command with the app option), to find what makes a spot slow -->
+        <profileable android:shell="true" />
         <activity
             android:name="com.ps2native.ffx.DualActivity"
             android:label="PS2 Native: FFX"
