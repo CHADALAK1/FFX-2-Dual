@@ -56,6 +56,31 @@ final class FfxMenu extends FrameLayout {
     static final int CMD_ABILITY = 2, CMD_EQUIP = 4;
     static final int CMD_ITEM = 1, CMD_STATUS = 5;  // the commands this menu shows itself; the rest open the game's menu
     static final int CMD_SPHERE = 0, PAGE_SPHERE = 101;  // the Sphere Grid: a live map (page 0 is home, so it has its own page number)
+    static final int CMD_OVERDRIVE = 3, CMD_AEONS = 6, CMD_FORMATION = 7, CMD_CONFIG = 8;
+    // Overdrive modes (found by setting Tidus's mode in the game's Overdrive screen): +0x30 of a character block is the mode in use
+    // (0 Warrior ... 16 Loner, the order of the game's mode text), +0x80 a u32 of the modes learned, a bit each, and +0x58 a u16 per
+    // mode that counts its uses down: at the end of a battle the game learns every mode whose count is 0 (0x1E1360). The game's Set
+    // Mode changes only the mode byte. Its list shows the learned ones, Stoic first.
+    static final int OD_MODE = 0x30, OD_LEARNED = 0x80, OD_COUNTS = 0x58, OD_MODES = 17;
+    static final String[] OD_MODE_NAMES = {"Warrior", "Comrade", "Stoic", "Healer", "Tactician", "Victim", "Dancer", "Avenger", "Slayer", "Hero",
+            "Rook", "Victor", "Coward", "Ally", "Sufferer", "Daredevil", "Loner"};
+    static final int[] OD_ORDER = {2, 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    // the aeons: character blocks 8 to 17 (7 is a guest), laid out as the party's; +0x24 is 0x11 once Yuna has the aeon
+    static final String[] AEONS = {"Valefor", "Ifrit", "Ixion", "Shiva", "Bahamut", "Anima", "Yojimbo", "Cindy", "Sandy", "Mindy"};
+    static final int AEON_FIRST = 8;
+    // the formation: the party in battle order (character numbers, 0xFF after the last), the first three fighting. The game's
+    // Formation swaps two of these bytes (and its menu's own copy at 0x67F860, which it makes again each time the menu opens).
+    static final int FORMATION = 0x31A038, FORMATION_MAX = 8, FRONT_LINE = 3;
+    // the game's options (found by switching each in its Config): bits of two bytes. Per setting: the byte (0 for 0x319FEC, 1 for
+    // 0x319FED), the bit, and 1 when a set bit means the first choice
+    static final int CONFIG_A = 0x319FEC, CONFIG_B = 0x319FED, SET_SOUND_MODE = 0x0024F1C8, CONFIG_SOUND = 0;
+    static final String[] CONFIG_NAMES = {"Sound", "Subtitles", "Names", "Cursor", "Help", "Aeons", "Map", "Vibration"};
+    static final String[][] CONFIG_CHOICES = {{"Stereo", "Mono"}, {"On", "Off"}, {"On", "Off"}, {"Default", "Memory"}, {"On", "Off"},
+            {"Default", "Short"}, {"On", "Off"}, {"On", "Off"}};
+    static final int[][] CONFIG_BITS = {{0, 0x01, 1}, {1, 0x02, 1}, {0, 0x20, 1}, {0, 0x02, 0}, {1, 0x04, 1}, {1, 0x08, 1}, {0, 0x40, 1}, {0, 0x10, 1}};
+    static final String[] CONFIG_HELP = {"Stereo or mono sound.", "Subtitles during scenes.", "The speaker's name with the subtitles.",
+            "Default: the game's menu cursors start at the top. Memory: they stay where they were.", "The help line in the game's menus.",
+            "Default: aeons' full summoning scenes. Short: shorter ones.", "The mini-map on the field.", "Controller vibration."};
     static final int NODE_TYPES = 119;  // entries of the game's node text table (Lv. 3 Lock ... Ultima)
     private static final boolean[] JOINED_NOW = new boolean[7];
     // gear: 22-byte entries from GEAR_BASE (+0 name id, +2 exists, +4 owner, +5 0 weapon / 1 armor, +11 slots, +14 four ability ids,
@@ -139,6 +164,13 @@ final class FfxMenu extends FrameLayout {
     private String[] gearNames, autoAbilityNames, commandNames;
     private int tableSearchTick = -100;
     private String lastEquip = "", lastAbility = "";
+    private String lastOverdrive = "", lastAeon = "", lastFormation = "", lastConfig = "";
+    private final LinearLayout overdrivePage, overdriveTabs, overdriveBody, aeonPage, aeonTabs, aeonBody, formationPage, formationBody,
+            configPage, configBody;
+    private String[] modeDescs;
+    private int modeSearchTick = -100;
+    private int aeonShown = 0;       // the Aeons page: which aeon (0 Valefor ... 9 Mindy)
+    private int formationPick = -1;  // the Formation page: the place picked to swap, or -1
     private final LinearLayout battlePage, battleCommands;
     private final TextView battleTitle;
     private String[] battleNames;      // the command table from "Attack": entry k = command 0x3000 + k
@@ -332,6 +364,32 @@ final class FfxMenu extends FrameLayout {
         castBar.setVisibility(View.GONE);
         abilityPage.addView(castBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 96));
         body.addView(abilityPage);
+
+        // the Overdrive page: a tab per party member, the mode in use, the modes learned (tap one to use it) and the others
+        overdrivePage = page("Overdrive");
+        overdriveTabs = new LinearLayout(context);
+        overdriveTabs.setOrientation(LinearLayout.HORIZONTAL);
+        overdrivePage.addView(overdriveTabs, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 76));
+        overdriveBody = scrolled(overdrivePage);
+        body.addView(overdrivePage);
+
+        // the Aeons page: a tab per aeon, then its numbers and abilities
+        aeonPage = page("Aeons");
+        aeonTabs = new LinearLayout(context);
+        aeonTabs.setOrientation(LinearLayout.HORIZONTAL);
+        aeonPage.addView(aeonTabs, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 76));
+        aeonBody = scrolled(aeonPage);
+        body.addView(aeonPage);
+
+        // the Formation page: the party in battle order; tap two to swap them
+        formationPage = page("Formation");
+        formationBody = scrolled(formationPage);
+        body.addView(formationPage);
+
+        // the Config page: the game's options
+        configPage = page("Config");
+        configBody = scrolled(configPage);
+        body.addView(configPage);
 
         // the Sphere Grid: a tab per party member (whose activations are lit), the map, and the game's own grid for using spheres
         spherePage = page("Sphere Grid");
@@ -859,8 +917,8 @@ final class FfxMenu extends FrameLayout {
         if (commandNames == null) {
             int at = DualActivity.nativeFind(join(encode("Delay Attack"), dash, encode("Delays action")), 0x100000, 0x2000000);
             if (at >= 0) {
-                commandNames = strings(at, 16000, LEARNED_BITS, 4);
-                commandDescs = strings(at, 16000, LEARNED_BITS, 4, 2);
+                commandNames = strings(at, 16000, LEARNED_BITS + 3, 4);  // and Shield, Boost and Dismiss (aeons)
+                commandDescs = strings(at, 16000, LEARNED_BITS + 3, 4, 2);
             }
         }
     }
@@ -1388,6 +1446,386 @@ final class FfxMenu extends FrameLayout {
         }
     }
 
+    // ------------------------------------------------------------------------------------------------ Overdrive, Aeons, Formation, Config
+
+    /** A scrolling column that fills the rest of a page. */
+    private LinearLayout scrolled(LinearLayout page) {
+        ScrollView s = new ScrollView(getContext());
+        LinearLayout col = new LinearLayout(getContext());
+        col.setOrientation(LinearLayout.VERTICAL);
+        s.addView(col);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        lp.setMargins(0, 10, 0, 0);
+        page.addView(s, lp);
+        return col;
+    }
+
+    private LinearLayout row() {
+        LinearLayout r = new LinearLayout(getContext());
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        return r;
+    }
+
+    private TextView header(String s, boolean first) {
+        TextView h = text(s, 16, GOLD, true);
+        h.setPadding(8, first ? 0 : 16, 0, 6);
+        return h;
+    }
+
+    /** A cell of a grid: a panel with a name, and a short note on its right. */
+    private LinearLayout cell(String name, String note, boolean gold, boolean dim) {
+        LinearLayout c = row();
+        c.setPadding(18, 0, 14, 0);
+        c.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, gold ? GOLD : RIM, 10));
+        TextView t = text(name, 18, gold ? GOLD : dim ? DIM : TEXT, gold);
+        t.setSingleLine(true);
+        t.setEllipsize(TextUtils.TruncateAt.END);
+        c.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (note != null) c.addView(text(note, 15, gold ? GOLD : DIM, false));
+        return c;
+    }
+
+    /** Lays cells out `per` to a row. */
+    private void grid(LinearLayout into, List<View> cells, int per, int height) {
+        for (int i = 0; i < cells.size(); i += per) {
+            LinearLayout r = row();
+            for (int c = 0; c < per; ++c) {
+                View v = i + c < cells.size() ? cells.get(i + c) : new View(getContext());
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, height, 1f);
+                lp.setMargins(4, 3, 4, 3);
+                r.addView(v, lp);
+            }
+            into.addView(r);
+        }
+    }
+
+    private static String modeName(int m) {
+        return m >= 0 && m < OD_MODES ? OD_MODE_NAMES[m] : "Mode " + m;
+    }
+
+    private String modeDesc(int m) {
+        return modeDescs != null && m >= 0 && m < modeDescs.length && modeDescs[m] != null ? modeDescs[m] : "";
+    }
+
+    /** The modes' descriptions ("Warrior", "-", "Charges when ...", "-" per mode): part of the game's menu text, always in memory. */
+    private void loadModeTable() {
+        if (modeDescs != null || ticks - modeSearchTick < 50) return;
+        modeSearchTick = ticks;
+        int at = DualActivity.nativeFind(join(encode("Warrior"), new byte[]{0, 0x47, 0}, encode("Charges when")), 0x100000, 0x2000000);
+        if (at < 0) return;
+        String[] d = strings(at, 3000, OD_MODES, 4, 2);
+        if (d[OD_MODES - 1] != null) modeDescs = d;
+    }
+
+    /** The Overdrive page: the mode in use and its gauge, the modes learned (tap one to use it), and how far off the others are. */
+    private void refreshOverdrive(byte[] chars) {
+        loadModeTable();
+        final int who = statusChar, o = who * CHAR_SIZE;
+        final int mode = chars[o + OD_MODE] & 0xFF, learned = u32(chars, o + OD_LEARNED);
+        final int odMax = chars[o + OD_MAX] & 0xFF, od = Math.min(chars[o + OD] & 0xFF, odMax);
+        StringBuilder counts = new StringBuilder();
+        for (int m = 0; m < OD_MODES; ++m) counts.append(u16(chars, o + OD_COUNTS + 2 * m)).append(',');
+        String key = who + ":" + mode + ":" + learned + ":" + od + "/" + odMax + ":" + counts + (modeDescs != null);
+        if (key.equals(lastOverdrive)) return;
+        lastOverdrive = key;
+        overdriveBody.removeAllViews();
+        LinearLayout now = new LinearLayout(getContext());
+        now.setOrientation(LinearLayout.VERTICAL);
+        now.setPadding(26, 12, 26, 16);
+        now.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, GOLD, 14));
+        LinearLayout head = row();
+        head.addView(text("Mode in use", 14, GOLD, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        head.addView(text("Gauge  " + od + " / " + odMax, 15, DIM, false));
+        now.addView(head);
+        now.addView(text(modeName(mode), 24, TEXT, true));
+        if (!modeDesc(mode).isEmpty()) now.addView(text(modeDesc(mode), 17, DIM, false));
+        Bar gauge = new Bar(getContext(), OD_COL);
+        gauge.set(odMax > 0 ? od / (float) odMax : 0);
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 12);
+        glp.setMargins(0, 10, 0, 0);
+        now.addView(gauge, glp);
+        overdriveBody.addView(now);
+        List<View> have = new ArrayList<>(), not = new ArrayList<>();
+        for (final int m : OD_ORDER) {
+            if ((learned >> m & 1) != 0) {
+                View c = cell(modeName(m), m == mode ? "In use" : null, m == mode, false);
+                c.setOnClickListener(v -> setMode(who, m));
+                have.add(c);
+            } else {
+                // the game counts each mode's uses down and learns it at the end of the battle where its count reaches 0
+                final int left = u16(chars, o + OD_COUNTS + 2 * m);
+                View c = cell(modeName(m), left == 0 ? "After battle" : left + " to go", false, true);
+                c.setOnClickListener(tick(v -> help.setText(modeName(m) + ": " + modeDesc(m)
+                        + (left == 0 ? "  Learned at the end of the next battle." : "  Learned after " + left + " more."))));
+                not.add(c);
+            }
+        }
+        overdriveBody.addView(header("Learned  (" + have.size() + ")", false));
+        grid(overdriveBody, have, 3, 58);
+        if (!not.isEmpty()) {
+            overdriveBody.addView(header("Not learned yet", false));
+            grid(overdriveBody, not, 3, 58);
+        }
+    }
+
+    /** Puts a learned mode in use, as the game's Set Mode does it: the mode byte of the character block. */
+    private void setMode(int who, int m) {
+        if (inBattle || DualActivity.peek1(MENU_OPEN, 1) != 0) {
+            gameSound(SOUND_ERROR);
+            help.setText(inBattle ? "The mode can't be changed during a battle." : "Close the game's menu first.");
+            return;
+        }
+        gameSound(SOUND_SELECT);
+        final int at = CHAR_BASE + who * CHAR_SIZE + OD_MODE;
+        if (DualActivity.peek1(at, 1) != m) DualActivity.nativePoke(at, 1, m);
+        lastOverdrive = "";
+        refresh();
+        help.setText(NAMES[who] + " uses " + modeName(m) + ". " + modeDesc(m));
+    }
+
+    private void rebuildAeonTabs(String joined) {
+        aeonTabs.removeAllViews();
+        int shown = 0;
+        for (int i = 0; i < AEONS.length; ++i) {
+            if (joined.charAt(i) != '1') continue;
+            final int a = i;
+            TextView tab = text(AEONS[i], 17, i == aeonShown ? INK : TEXT, true);
+            tab.setGravity(Gravity.CENTER);
+            tab.setSingleLine(true);
+            if (i == aeonShown) tab.setShadowLayer(0, 0, 0, 0);
+            tab.setBackground(i == aeonShown ? panel(GOLD, Color.rgb(200, 150, 60), GOLD, 12) : panel(CMD_TOP, CMD_BOTTOM, RIM, 12));
+            tab.setOnClickListener(tick(v -> {
+                aeonShown = a;
+                lastAeon = "";
+                refresh();
+            }));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+            lp.setMargins(4, 0, 4, 0);
+            aeonTabs.addView(tab, lp);
+            ++shown;
+        }
+        for (; shown < 5; ++shown) aeonTabs.addView(new View(getContext()), new LinearLayout.LayoutParams(0, 1, 1f));  // a lone tab stays tab-sized
+    }
+
+    /** The Aeons page: the aeon's HP, MP, gauge and attributes, and the abilities it has (the same blocks as the party, from 8). */
+    private void refreshAeons() {
+        loadGearTables();
+        byte[] all = read(CHAR_BASE + AEON_FIRST * CHAR_SIZE, CHAR_SIZE * AEONS.length);
+        StringBuilder joined = new StringBuilder();
+        for (int i = 0; i < AEONS.length; ++i) joined.append((all[i * CHAR_SIZE + JOINED] & 0xFF) == 0x11 ? '1' : '0');
+        if (joined.charAt(aeonShown) != '1' && joined.indexOf("1") >= 0) aeonShown = joined.indexOf("1");
+        final int o = aeonShown * CHAR_SIZE;
+        String tabsKey = joined + ":" + aeonShown + ":";
+        String key = tabsKey + java.util.Arrays.hashCode(java.util.Arrays.copyOfRange(all, o, o + CHAR_SIZE)) + (commandNames != null);
+        if (key.equals(lastAeon)) return;
+        if (!lastAeon.startsWith(tabsKey)) rebuildAeonTabs(joined.toString());
+        lastAeon = key;
+        aeonBody.removeAllViews();
+        if (joined.indexOf("1") < 0) {
+            aeonBody.addView(text("There are no aeons yet.", 19, DIM, false));
+            help.setText("Aeons show here once Yuna has one.");
+            return;
+        }
+        int hp = u32(all, o + HP), hpMax = u32(all, o + HP_MAX), mp = u32(all, o + MP), mpMax = u32(all, o + MP_MAX);
+        int odMax = all[o + OD_MAX] & 0xFF, od = Math.min(all[o + OD] & 0xFF, odMax);
+        LinearLayout box = new LinearLayout(getContext());
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(30, 12, 30, 14);
+        box.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 14));
+        String[] labels = new String[4 + STAT_NAMES.length], values = new String[labels.length];
+        labels[0] = "HP";
+        values[0] = hp + " / " + hpMax;
+        labels[1] = "MP";
+        values[1] = mp + " / " + mpMax;
+        labels[2] = "Overdrive";
+        values[2] = od + " / " + odMax;
+        labels[3] = "";
+        values[3] = "";
+        for (int k = 0; k < STAT_NAMES.length; ++k) {
+            labels[4 + k] = STAT_NAMES[k];
+            values[4 + k] = String.valueOf(all[o + STATS + k] & 0xFF);
+        }
+        for (int i = 0; i < labels.length; i += 2) {
+            LinearLayout r = row();
+            for (int k = i; k < i + 2; ++k) {
+                r.addView(text(labels[k], 18, DIM, false), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                TextView v = text(values[k], 19, TEXT, true);
+                v.setGravity(Gravity.END);
+                v.setSingleLine(true);
+                LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f);
+                vlp.setMargins(0, 0, k == i ? 44 : 0, 0);
+                r.addView(v, vlp);
+            }
+            r.setPadding(0, 3, 0, 3);
+            box.addView(r, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        aeonBody.addView(box);
+        if (commandNames == null) {
+            aeonBody.addView(header("Reading the ability names...", false));
+            return;
+        }
+        // its abilities: the same bits as the party's (Shield, Boost and Dismiss just after the Black Magic)
+        boolean any = false;
+        for (int g = 0; g <= ABILITY_GROUPS.length; ++g) {
+            int from = g < ABILITY_GROUPS.length ? ABILITY_GROUP_START[g] : LEARNED_BITS, to = g < ABILITY_GROUPS.length ? ABILITY_GROUP_START[g + 1] : LEARNED_BITS + 3;
+            List<View> cells = new ArrayList<>();
+            for (int n = from; n < to && n < commandNames.length; ++n) {
+                if (!learnedBit(all, o, n + LEARNED_FIRST_BIT) || commandNames[n] == null) continue;
+                final int k = n;
+                View c = cell(commandNames[n], null, false, false);
+                c.setOnClickListener(tick(v -> help.setText(commandNames[k] + (commandDescs != null && k < commandDescs.length && commandDescs[k] != null ? ": " + commandDescs[k] : ""))));
+                cells.add(c);
+            }
+            if (cells.isEmpty()) continue;
+            aeonBody.addView(header(g < ABILITY_GROUPS.length ? ABILITY_GROUPS[g] : "Commands", false));
+            grid(aeonBody, cells, 3, 52);
+            any = true;
+        }
+        if (!any) aeonBody.addView(header("No abilities yet", false));
+    }
+
+    private static String memberName(int who) {
+        return who >= 0 && who < NAMES.length ? NAMES[who] : "Guest";
+    }
+
+    /** The Formation page: the party in battle order, the first three fighting; tap two to swap them. */
+    private void refreshFormation(byte[] chars) {
+        byte[] order = read(FORMATION, FORMATION_MAX);
+        StringBuilder key = new StringBuilder().append(formationPick).append(':');
+        for (byte b : order) key.append(b & 0xFF).append(',');
+        for (int i = 0; i < NAMES.length; ++i) key.append(u32(chars, i * CHAR_SIZE + HP)).append('/').append(u32(chars, i * CHAR_SIZE + MP)).append(';');
+        if (key.toString().equals(lastFormation)) return;
+        lastFormation = key.toString();
+        formationBody.removeAllViews();
+        for (int i = 0; i < order.length; ++i) {
+            final int who = order[i] & 0xFF, place = i;
+            if (who == 0xFF) break;
+            if (i == 0) formationBody.addView(header("Front line", true));
+            if (i == FRONT_LINE) formationBody.addView(header("Reserve", false));
+            boolean picked = place == formationPick;
+            LinearLayout r = row();
+            r.setPadding(20, 0, 26, 0);
+            r.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, picked ? GOLD : RIM, 12));
+            TextView name = text(memberName(who), 21, picked ? GOLD : TEXT, true);
+            if (who < NAMES.length && art.portraits[who] != null) {
+                BitmapDrawable d = new BitmapDrawable(getResources(), face(art.portraits[who], 54));
+                d.setBounds(0, 0, 54, 54);
+                name.setCompoundDrawables(d, null, null, null);
+                name.setCompoundDrawablePadding(14);
+            }
+            name.setGravity(Gravity.CENTER_VERTICAL);
+            r.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if (who < NAMES.length) {
+                int o = who * CHAR_SIZE;
+                r.addView(text("HP " + u32(chars, o + HP) + " / " + u32(chars, o + HP_MAX) + "     MP " + u32(chars, o + MP) + " / " + u32(chars, o + MP_MAX), 17, DIM, false));
+                r.setOnClickListener(v -> pickPlace(place));
+            }
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 78);
+            lp.setMargins(0, 3, 0, 3);
+            formationBody.addView(r, lp);
+        }
+    }
+
+    /** A place on the Formation page was tapped: the first tap picks it, the second swaps the two (the party order bytes, as the
+     *  game's Formation does it; its menu copies the order again each time it opens). */
+    private void pickPlace(int place) {
+        byte[] order = read(FORMATION, FORMATION_MAX);
+        if (formationPick < 0 || formationPick >= order.length) {
+            gameSound(SOUND_SELECT);
+            formationPick = place;
+            lastFormation = "";
+            refresh();
+            help.setText("Now tap who " + memberName(order[place] & 0xFF) + " should swap places with.");
+            return;
+        }
+        if (formationPick == place) {
+            gameSound(SOUND_CANCEL);
+            formationPick = -1;
+            lastFormation = "";
+            refresh();
+            help.setText("Tap two party members to swap them. The first three fight.");
+            return;
+        }
+        final int a = order[formationPick] & 0xFF, b = order[place] & 0xFF;
+        if (inBattle || DualActivity.peek1(MENU_OPEN, 1) != 0) {
+            gameSound(SOUND_ERROR);
+            help.setText(inBattle ? "The formation can't be changed from here during a battle." : "Close the game's menu first.");
+        } else {
+            DualActivity.nativePoke(FORMATION + formationPick, 1, b);
+            DualActivity.nativePoke(FORMATION + place, 1, a);
+            gameSound(SOUND_SELECT);
+            help.setText(memberName(a) + " and " + memberName(b) + " swapped places.");
+        }
+        formationPick = -1;
+        lastFormation = "";
+        refresh();
+    }
+
+    private static boolean configFirst(int k, int a, int b) {
+        int[] f = CONFIG_BITS[k];
+        boolean set = ((f[0] == 0 ? a : b) & f[1]) != 0;
+        return set == (f[2] == 1);
+    }
+
+    /** The Config page: each setting with its two choices, the one in use lit. */
+    private void refreshConfig() {
+        final int a = DualActivity.peek1(CONFIG_A, 1), b = DualActivity.peek1(CONFIG_B, 1);
+        String key = a + ":" + b;
+        if (key.equals(lastConfig)) return;
+        lastConfig = key;
+        configBody.removeAllViews();
+        for (int i = 0; i < CONFIG_NAMES.length; ++i) {
+            final int k = i;
+            final boolean first = configFirst(k, a, b);
+            LinearLayout r = row();
+            r.setPadding(26, 0, 12, 0);
+            r.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 12));
+            r.setOnClickListener(tick(v -> help.setText(CONFIG_HELP[k])));
+            r.addView(text(CONFIG_NAMES[k], 20, TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            for (int c = 0; c < 2; ++c) {
+                final boolean choiceFirst = c == 0, on = choiceFirst == first;
+                TextView t = text(CONFIG_CHOICES[k][c], 18, on ? INK : TEXT, true);
+                t.setGravity(Gravity.CENTER);
+                t.setSingleLine(true);
+                if (on) t.setShadowLayer(0, 0, 0, 0);
+                t.setBackground(on ? panel(GOLD, Color.rgb(200, 150, 60), GOLD, 10) : panel(CMD_TOP, CMD_BOTTOM, RIM, 10));
+                t.setOnClickListener(v -> setConfig(k, choiceFirst));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 54, 0.6f);
+                lp.setMargins(8, 0, 0, 0);
+                r.addView(t, lp);
+            }
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 72);
+            rlp.setMargins(0, k == 0 ? 0 : 6, 0, 0);
+            configBody.addView(r, rlp);
+        }
+    }
+
+    /** Sets one of the game's options: its bit, as the game's Config does it; Sound also goes to the sound driver through the game's
+     *  own routine (0x24F1C8: 1 stereo, 2 mono), which the game's Config calls as well. */
+    private void setConfig(final int k, final boolean first) {
+        if (DualActivity.peek1(MENU_OPEN, 1) != 0) {
+            gameSound(SOUND_ERROR);
+            help.setText("Close the game's menu first.");
+            return;
+        }
+        final int[] f = CONFIG_BITS[k];
+        final int at = f[0] == 0 ? CONFIG_A : CONFIG_B, was = DualActivity.peek1(at, 1);
+        final int now = first == (f[2] == 1) ? was | f[1] : was & ~f[1];
+        gameSound(SOUND_SELECT);
+        help.setText(CONFIG_NAMES[k] + ": " + CONFIG_CHOICES[k][first ? 0 : 1] + ".  " + CONFIG_HELP[k]);
+        if (now == was) return;
+        DualActivity.nativePoke(at, 1, now);
+        if (k == CONFIG_SOUND) host.presses().execute(() -> {
+            try {
+                SphereActions.guestCall(SET_SOUND_MODE, first ? 1 : 2, 0);
+            } catch (InterruptedException ignored) {
+            }
+        });
+        lastConfig = "";
+        refresh();
+    }
+
     private void loadBattleNames() {
         if (battleNames != null || ticks - tableSearchTick < 50) return;
         tableSearchTick = ticks;
@@ -1596,20 +2034,30 @@ final class FfxMenu extends FrameLayout {
         statusPage.setVisibility(which == CMD_STATUS ? View.VISIBLE : View.GONE);
         equipPage.setVisibility(which == CMD_EQUIP ? View.VISIBLE : View.GONE);
         abilityPage.setVisibility(which == CMD_ABILITY ? View.VISIBLE : View.GONE);
+        overdrivePage.setVisibility(which == CMD_OVERDRIVE ? View.VISIBLE : View.GONE);
+        aeonPage.setVisibility(which == CMD_AEONS ? View.VISIBLE : View.GONE);
+        formationPage.setVisibility(which == CMD_FORMATION ? View.VISIBLE : View.GONE);
+        configPage.setVisibility(which == CMD_CONFIG ? View.VISIBLE : View.GONE);
         spherePage.setVisibility(which == PAGE_SPHERE ? View.VISIBLE : View.GONE);
         battlePage.setVisibility(which == PAGE_BATTLE ? View.VISIBLE : View.GONE);
         if (which != PAGE_BATTLE) setBattleView(VIEW_COMMANDS);
         battleKey = "";
-        lastEquip = lastAbility = "";
+        lastEquip = lastAbility = lastOverdrive = lastAeon = lastFormation = lastConfig = "";
+        formationPick = -1;
         if (which != CMD_EQUIP) equipPick = -1;
         castPick = -1;
         if (castBar != null) castBar.setVisibility(View.GONE);
         help.setText(which == CMD_ITEM ? "Tap an item, then who to use it on." : which == CMD_STATUS || which == CMD_EQUIP || which == CMD_ABILITY ? "Tap a name to see that character."
                 : which == PAGE_BATTLE ? "Tap a command. The pad moves through lists and targets on the main screen."
-                : which == PAGE_SPHERE ? "Drag to move, pinch or double tap to zoom, tap a node to see it." : "Select a command.");
+                : which == PAGE_SPHERE ? "Drag to move, pinch or double tap to zoom, tap a node to see it."
+                : which == CMD_OVERDRIVE ? "Tap a learned mode to use it."
+                : which == CMD_AEONS ? "Tap an aeon to see it, or an ability to read about it."
+                : which == CMD_FORMATION ? "Tap two party members to swap them. The first three fight."
+                : which == CMD_CONFIG ? "Tap a choice to change it." : "Select a command.");
         if (which == CMD_STATUS) rebuildTabs(statusTabs);
         if (which == CMD_EQUIP) rebuildTabs(equipTabs);
         if (which == CMD_ABILITY) rebuildTabs(abilityTabs);
+        if (which == CMD_OVERDRIVE) rebuildTabs(overdriveTabs);
         if (which == PAGE_SPHERE) {
             rebuildTabs(sphereTabs);
             sphereGrid.refreshLive();
@@ -1674,7 +2122,8 @@ final class FfxMenu extends FrameLayout {
     }
 
     private static boolean isLive(int cmd) {
-        return cmd == CMD_ITEM || cmd == CMD_STATUS || cmd == CMD_EQUIP || cmd == CMD_ABILITY || cmd == CMD_SPHERE;
+        return cmd == CMD_ITEM || cmd == CMD_STATUS || cmd == CMD_EQUIP || cmd == CMD_ABILITY || cmd == CMD_SPHERE || cmd == CMD_OVERDRIVE
+                || cmd == CMD_AEONS || cmd == CMD_FORMATION || cmd == CMD_CONFIG;
     }
 
     private void rebuildTabs(final LinearLayout tabs) {
@@ -1701,7 +2150,7 @@ final class FfxMenu extends FrameLayout {
                     sphereGrid.setWho(who);
                     nodePicked(sphereGrid.picked());
                 }
-                lastEquip = lastAbility = "";
+                lastEquip = lastAbility = lastOverdrive = "";
                 castPick = -1;
                 castBar.setVisibility(View.GONE);
                 refresh();
@@ -2097,6 +2546,10 @@ final class FfxMenu extends FrameLayout {
         if (page == CMD_ITEM && ticks % 5 == 0) refreshItems();
         if (page == CMD_EQUIP && ticks % 5 == 0) refreshEquip(chars);
         if (page == CMD_ABILITY && ticks % 5 == 0) refreshAbilities(chars);
+        if (page == CMD_OVERDRIVE && ticks % 5 == 0) refreshOverdrive(chars);
+        if (page == CMD_AEONS && ticks % 5 == 0) refreshAeons();
+        if (page == CMD_FORMATION && ticks % 5 == 0) refreshFormation(chars);
+        if (page == CMD_CONFIG && ticks % 5 == 0) refreshConfig();
         if (page == PAGE_SPHERE && ticks % 5 == 0) {
             loadNodeNames();
             sphereGrid.refreshLive();
