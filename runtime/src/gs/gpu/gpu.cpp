@@ -89,9 +89,22 @@ std::uint32_t g_frame_latency = 0;  // pictures the swap chain may keep in fligh
 std::uint32_t g_surface_width = 0, g_surface_height = 0;
 
 WGPURenderPipeline g_blit = nullptr;
+// blit.wgsl made for each look (its LOOK, 0 to 5): the program of one look runs faster than g_blit with them all (present_pipeline).
+// g_blit_reduced is its fs_reduced, a picture bigger than the window, drawn after the look's program; each leaves the other's pixels.
+// A look's program is made the first time that look is drawn (about 50 ms each on the Thor, so all six at the start took 0.4 s), from
+// the module and layout kept here; g_blit_mutex because present_again may draw from another thread than present.
+constexpr std::uint32_t kLooks = 6;
+WGPURenderPipeline g_blit_look[kLooks] = {};
+WGPURenderPipeline g_blit_reduced = nullptr;
+WGPUShaderModule g_blit_module = nullptr;
+WGPUPipelineLayout g_blit_pipeline_layout = nullptr;
+bool g_blit_has_look = false;  // the module declares LOOK (a shader from PS2_BLIT_SHADER may not)
+bool g_blit_tried[kLooks] = {};
+std::mutex g_blit_mutex;
 // PS2_BLIT_CHECK=<file>: a second present pass from that WGSL file (the blit to compare with, e.g. blit.wgsl before a change), drawn
-// with g_blit into two textures of the window's size after every timed present of a PS2_GPU_PROFILE window run; the bytes are compared
-// and a line "[blit-check]" says how many window pixels differ (a measuring aid for changes to blit.wgsl: they must give the same pixels)
+// with the present programs into two textures of the window's size after every timed present of a PS2_GPU_PROFILE window run; the
+// bytes are compared and a line "[blit-check]" says how many window pixels differ (a measuring aid for changes to blit.wgsl: they must
+// give the same pixels)
 WGPURenderPipeline g_blit_ref = nullptr;
 WGPUBindGroupLayout g_blit_layout = nullptr;
 WGPUBindGroup g_blit_group = nullptr;
@@ -3449,9 +3462,58 @@ void ensure_capacity() {
     if (changed || !g_group) rebuild_group();
 }
 
-// The picture onto the window's texture: the blit (blit.wgsl) and the overlay panel, one render pass. With `pipeline` (PS2_BLIT_CHECK)
-// that present pass instead of g_blit, and no overlay.
-void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPassTimestampWrites *timestamps, WGPURenderPipeline pipeline = nullptr) {
+// blit.wgsl's program for the window's format: `entry` (fs or fs_reduced), made for `look` (its LOOK) when that is under kLooks;
+// from `module` instead of blit.wgsl's for PS2_BLIT_CHECK's program.
+WGPURenderPipeline make_blit_pipeline(const char *entry, std::uint32_t look, WGPUShaderModule module = g_blit_module) {
+    WGPUColorTargetState color = WGPU_COLOR_TARGET_STATE_INIT;
+    color.format = g_surface_format;
+    WGPUConstantEntry constant = WGPU_CONSTANT_ENTRY_INIT;
+    constant.key = view("LOOK");
+    constant.value = static_cast<double>(look);
+    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
+    fragment.module = module;
+    fragment.entryPoint = view(entry);
+    fragment.targetCount = 1;
+    fragment.targets = &color;
+    if (look < kLooks) fragment.constantCount = 1, fragment.constants = &constant;
+    WGPURenderPipelineDescriptor rd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rd.layout = g_blit_pipeline_layout;
+    rd.vertex.module = module;
+    rd.vertex.entryPoint = view("vs");
+    rd.fragment = &fragment;
+    return wgpuDeviceCreateRenderPipeline(g_device, &rd);
+}
+
+// The present pass's program for the picture look of now (ps2::video_options): the one made for that look, or g_blit for any look.
+// The look's program ignores the look in the parameters, so a look changed between present() and this pass is drawn as it is now.
+WGPURenderPipeline present_pipeline() {
+    const std::uint32_t look = ps2::video_options();
+    std::lock_guard<std::mutex> lock(g_blit_mutex);
+    if (look >= kLooks) return g_blit;
+    if (!g_blit_look[look] && !g_blit_tried[look] && g_blit_has_look && g_blit_module) {
+        g_blit_tried[look] = true;
+        const auto start = std::chrono::steady_clock::now();
+        g_blit_look[look] = make_blit_pipeline("fs", look);
+        std::fprintf(stderr, "[gpu] present program of look %u made in %.0f ms\n", look,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    }
+    return g_blit_look[look] ? g_blit_look[look] : g_blit;
+}
+
+// The present pass's draws with the bind group of its parameters: the look's program, then fs_reduced (blit.wgsl).
+void draw_picture(WGPURenderPassEncoder rp, WGPUBindGroup group) {
+    wgpuRenderPassEncoderSetPipeline(rp, present_pipeline());
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, group, 0, nullptr);
+    wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+    if (g_blit_reduced) {
+        wgpuRenderPassEncoderSetPipeline(rp, g_blit_reduced);
+        wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+    }
+}
+
+// The picture onto the window's texture: the blit (blit.wgsl) and the overlay panel, one render pass. With `ref` (PS2_BLIT_CHECK)
+// that program instead of blit.wgsl's; `overlay` false leaves the panel out (the check compares the picture alone).
+void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPassTimestampWrites *timestamps, WGPURenderPipeline ref = nullptr, bool overlay = true) {
     WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     color.view = view;
     color.loadOp = WGPULoadOp_Clear;
@@ -3466,10 +3528,14 @@ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPass
     const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
     const float vw = std::min(w, h * aspect), vh = vw / aspect;
     wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
-    wgpuRenderPassEncoderSetPipeline(rp, pipeline ? pipeline : g_blit);
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
-    wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
-    if (!pipeline && g_overlay.on && g_overlay.group && g_surface_width && g_surface_height) {
+    if (ref) {
+        wgpuRenderPassEncoderSetPipeline(rp, ref);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, g_blit_group, 0, nullptr);
+        wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+    } else {
+        draw_picture(rp, g_blit_group);
+    }
+    if (!ref && overlay && g_overlay.on && g_overlay.group && g_surface_width && g_surface_height) {
         // the panel's own rectangle, cut to the window (a window made smaller than the panel shows its top left part)
         const std::uint32_t ox = std::min(g_overlay.x, g_surface_width - 1), oy = std::min(g_overlay.y, g_surface_height - 1);
         const std::uint32_t ow = std::min(g_overlay.width, g_surface_width - ox), oh = std::min(g_overlay.height, g_surface_height - oy);
@@ -3497,7 +3563,7 @@ void blit_check() {
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
     for (int i = 0; i < 2; ++i) {
         WGPUTextureView v = wgpuTextureCreateView(tex[i], nullptr);
-        encode_present(enc, v, nullptr, i ? g_blit_ref : g_blit);
+        encode_present(enc, v, nullptr, i ? g_blit_ref : nullptr, false);
         wgpuTextureViewRelease(v);
         WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
         src.texture = tex[i];
@@ -6036,20 +6102,26 @@ bool attach_surface(const SurfaceTarget &target) {
     pld.bindGroupLayoutCount = 1;
     pld.bindGroupLayouts = &layout;
     WGPUPipelineLayout pipeline_layout = wgpuDeviceCreatePipelineLayout(g_device, &pld);
-    WGPUColorTargetState color = WGPU_COLOR_TARGET_STATE_INIT;
-    color.format = g_surface_format;
-    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-    fragment.module = module;
-    fragment.entryPoint = view("fs");
-    fragment.targetCount = 1;
-    fragment.targets = &color;
-    WGPURenderPipelineDescriptor rd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    rd.layout = pipeline_layout;
-    rd.vertex.module = module;
-    rd.vertex.entryPoint = view("vs");
-    rd.fragment = &fragment;
-    g_blit = wgpuDeviceCreateRenderPipeline(g_device, &rd);
-    wgpuShaderModuleRelease(module);
+    {
+        // g_blit (every look) and fs_reduced, where the shader has it; the look in use is made just below, the others when drawn
+        std::lock_guard<std::mutex> lock(g_blit_mutex);
+        const auto release = [](WGPURenderPipeline &p) {
+            if (p) wgpuRenderPipelineRelease(p);
+            p = nullptr;
+        };
+        release(g_blit);
+        release(g_blit_reduced);
+        for (std::uint32_t look = 0; look < kLooks; ++look) release(g_blit_look[look]), g_blit_tried[look] = false;
+        if (g_blit_module) wgpuShaderModuleRelease(g_blit_module);
+        if (g_blit_pipeline_layout) wgpuPipelineLayoutRelease(g_blit_pipeline_layout);
+        g_blit_module = module;
+        g_blit_pipeline_layout = pipeline_layout;
+        const std::string_view source = blit_text.empty() ? std::string_view(kBlitShader) : std::string_view(blit_text);
+        g_blit_has_look = source.find("override LOOK") != std::string_view::npos;
+        g_blit = make_blit_pipeline("fs", kLooks);
+        if (source.find("fn fs_reduced(") != std::string_view::npos) g_blit_reduced = make_blit_pipeline("fs_reduced", kLooks);
+    }
+    present_pipeline();
     if (const std::string path = os::env("PS2_BLIT_CHECK"); !path.empty() && !g_blit_ref) {
         std::string ref_text;
         if (std::FILE *f = os::open(path.c_str(), "rb")) {
@@ -6059,14 +6131,11 @@ bool attach_surface(const SurfaceTarget &target) {
         }
         if (!ref_text.empty()) {
             WGPUShaderModule ref = make_module(WGPUStringView{ref_text.data(), ref_text.size()});
-            fragment.module = ref;
-            rd.vertex.module = ref;
-            g_blit_ref = wgpuDeviceCreateRenderPipeline(g_device, &rd);
+            g_blit_ref = make_blit_pipeline("fs", kLooks, ref);
             wgpuShaderModuleRelease(ref);
         }
         std::fprintf(stderr, "[gpu] blit check against %s (%zu bytes)%s\n", path.c_str(), ref_text.size(), g_blit_ref ? "" : ": not made");
     }
-    wgpuPipelineLayoutRelease(pipeline_layout);
     g_blit_params = make_buffer(48, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
     WGPUBindGroupEntry be[2] = {WGPU_BIND_GROUP_ENTRY_INIT, WGPU_BIND_GROUP_ENTRY_INIT};
     be[0].binding = 0;
@@ -6500,9 +6569,7 @@ void present_crop(const std::uint32_t *words) {
     rd.colorAttachments = &color;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
     wgpuRenderPassEncoderSetViewport(rp, (W - vw) * 0.5f, std::min(c.top * H, H - vh), vw, vh, 0.0f, 1.0f);
-    wgpuRenderPassEncoderSetPipeline(rp, g_blit);
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, group, 0, nullptr);
-    wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+    draw_picture(rp, group);
     wgpuRenderPassEncoderEnd(rp);
     wgpuRenderPassEncoderRelease(rp);
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);

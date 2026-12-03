@@ -20,6 +20,18 @@ struct Blit {
 @group(0) @binding(0) var<storage, read> pixels: array<u32>;
 @group(0) @binding(1) var<uniform> blit: Blit;
 
+// The look this pipeline draws, 0 to 5 (the bits of blit.options: 1 smooth edges, 2 soft, 4 sharp). gpu.cpp makes one pipeline per
+// look (present_pipeline), so the driver compiles only that look's code; the default, LOOK_ANY, reads the look from blit.options.
+// On the Thor (Adreno 740) the program with every look in drew the sharp look with smooth edges in 4.0 ms a picture, and the program
+// of that look alone in 3.2, with the same pixels: the bigger program ran slower as a whole, not only in the parts it skips.
+const LOOK_ANY: u32 = 0xFFFFFFFFu;
+override LOOK: u32 = LOOK_ANY;
+
+fn look() -> u32 {
+    if (LOOK == LOOK_ANY) { return blit.options; }
+    return LOOK;
+}
+
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -47,7 +59,7 @@ fn sample(base: u32, uv: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(f32(blit.width), f32(blit.height));
     let t = uv * size;
     var p: vec2<f32>;
-    if ((blit.options & 6u) != 0u) {
+    if ((look() & 6u) != 0u) {
         p = t - 0.5;
     } else {
         let scale = max(floor(vec2<f32>(f32(blit.out_width), f32(blit.out_height)) / size), vec2<f32>(1.0));
@@ -145,13 +157,12 @@ fn sharp_scene(uv: vec2<f32>, edges: bool) -> vec3<f32> {
     let sharp = (c + (n + s + w + e) * k) / (1.0 + 4.0 * k);
     if (!edges) { return sharp; }
     // edge_aa's source pixel (the one uv falls in) is the block's (1, 1) or (2, 2) or a mix of the two per axis
+    // (floor(uv * size) is floor(p) or the one after, as p is uv * size - 0.5: the block's column and row 0 or 1. The first version
+    // went to the whole edge_aa for any other case, which never comes; that unused copy cost about a fifth of the pass on the Thor.)
     let at = vec2<i32>(floor(uv * size));
-    let dx = at.x - x;
-    let dy = at.y - y;
-    if (dx < 0 || dx > 1 || dy < 0 || dy > 1) { return edge_aa(uv, sharp); }
-    let xl = dx == 1;
-    let yl = dy == 1;
-    // the corners of the 3x3 around it and its middle: block columns dx, dx + 1, dx + 2 and rows dy, dy + 1, dy + 2
+    let xl = at.x > x;
+    let yl = at.y > y;
+    // the corners of the 3x3 around it and its middle: block columns xl, xl + 1, xl + 2 and rows yl, yl + 1, yl + 2 (xl, yl as 0 or 1)
     let nw = luma(select(select(t00, t01, xl), select(t10, t11, xl), yl));
     let ne = luma(select(select(t02, t03, xl), select(t12, t13, xl), yl));
     let sw = luma(select(select(t20, t21, xl), select(t30, t31, xl), yl));
@@ -240,17 +251,27 @@ fn reduced_scene(uv: vec2<f32>) -> vec3<f32> {
     return sum / f32(n.x * n.y);
 }
 
+fn reduced() -> bool {
+    return blit.width > blit.out_width + blit.out_width / 16u || blit.height > blit.out_height + blit.out_height / 16u;
+}
+
+// A picture bigger than the window is drawn by fs_reduced: gpu.cpp draws both programs, and each leaves the other's pictures alone.
+// (With reduced_scene's loop in this program, the sharp look took 3.9 ms a picture on the Thor instead of 3.2.)
 @fragment
 fn fs(in: VertexOut) -> @location(0) vec4<f32> {
+    if (reduced()) { discard; }
     var c: vec3<f32>;
-    if (blit.width > blit.out_width + blit.out_width / 16u || blit.height > blit.out_height + blit.out_height / 16u) {
-        return vec4<f32>(clamp(reduced_scene(in.uv), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
-    }
-    if ((blit.options & 4u) != 0u) {
-        c = sharp_scene(in.uv, (blit.options & 1u) != 0u);
+    if ((look() & 4u) != 0u) {
+        c = sharp_scene(in.uv, (look() & 1u) != 0u);
     } else {
         c = scene(in.uv);
-        if ((blit.options & 1u) != 0u) { c = edge_aa(in.uv, c); }
+        if ((look() & 1u) != 0u) { c = edge_aa(in.uv, c); }
     }
     return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
+@fragment
+fn fs_reduced(in: VertexOut) -> @location(0) vec4<f32> {
+    if (!reduced()) { discard; }
+    return vec4<f32>(clamp(reduced_scene(in.uv), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
