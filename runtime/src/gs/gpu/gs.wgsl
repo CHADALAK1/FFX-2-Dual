@@ -2,7 +2,7 @@ struct Params {
     v: array<vec4<u32>, 16>,
 }
 
-@group(0) @binding(0) var<storage, read_write> vram: array<atomic<u32>>;
+@group(0) @binding(0) var<storage, read_write> vram: array<atomic<u32>>;  // atomic
 @group(0) @binding(1) var<storage, read> tables: array<u32>;
 @group(0) @binding(2) var<uniform> params: Params;
 @group(0) @binding(3) var<storage, read> data: array<u32>;
@@ -10,6 +10,18 @@ struct Params {
 @group(0) @binding(5) var<storage, read_write> scratch: array<u32>;
 @group(0) @binding(6) var<storage, read> cache: array<u32>;
 @group(0) @binding(7) var<storage, read_write> decoded: array<u32>;
+
+// Graphics memory is read and written only through these three. gpu.cpp can build this text twice (non_atomic_text; PS2_GPU_NONATOMIC, on by default only
+// on Android): as it is, every access atomic, for the commands whose threads write parts of the same word (16-, 8- and 4-bit pixels: a word holds
+// pixels of two tiles or of neighbouring threads), and with the four lines marked "atomic" swapped for plain reads and writes, for every command
+// that only reads graphics memory and for the draws, uploads and copies whose threads each write whole words of their own (32- and 24-bit
+// pixels). Atomic accesses are slow on the Adreno 740 of the
+// AYN Thor: with every access plain the draw program took 3.4 s instead of 4.2 s of the chip's time over 800 frames of Final Fantasy X, and the
+// texture decodes less than half.
+
+fn vram_load(i: u32) -> u32 { return atomicLoad(&vram[i]); }  // atomic
+fn vram_store(i: u32, v: u32) { atomicStore(&vram[i], v); }  // atomic
+fn vram_xor(i: u32, v: u32) { atomicXor(&vram[i], v); }  // atomic
 
 override SCALE: u32 = 1u;
 override TILE: u32 = 16u;
@@ -224,12 +236,12 @@ fn addr(f: Fmt, x: u32, y: u32) -> Loc {
 }
 
 fn load_at(l: Loc, k: u32) -> u32 {
-    return (atomicLoad(&vram[l.word * SCALE * SCALE + k]) >> l.shift) & l.mask;
+    return (vram_load(l.word * SCALE * SCALE + k) >> l.shift) & l.mask;
 }
 
 fn read_sample(psm: u32, bp: u32, bw: u32, x: u32, y: u32, k: u32) -> u32 {
     let l = locate(psm, bp, bw, x, y);
-    return (atomicLoad(&vram[l.word * SCALE * SCALE + k]) >> l.shift) & l.mask;
+    return (vram_load(l.word * SCALE * SCALE + k) >> l.shift) & l.mask;
 }
 
 fn read_pixel(psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> u32 {
@@ -244,17 +256,17 @@ fn read_pixel(psm: u32, bp: u32, bw: u32, x: u32, y: u32) -> u32 {
 fn store_diff(l: Loc, k: u32, old: u32, value: u32) {
     let flip = (old ^ value) & l.mask;
     if (flip != 0u) {
-        atomicXor(&vram[l.word * SCALE * SCALE + k], flip << l.shift);
+        vram_xor(l.word * SCALE * SCALE + k, flip << l.shift);
     }
 }
 
 fn store(l: Loc, k: u32, value: u32) {
     let w = l.word * SCALE * SCALE + k;
     if (l.mask == 0xFFFFFFFFu) {
-        atomicStore(&vram[w], value);
+        vram_store(w, value);
         return;
     }
-    store_diff(l, k, (atomicLoad(&vram[w]) >> l.shift) & l.mask, value);
+    store_diff(l, k, (vram_load(w) >> l.shift) & l.mask, value);
 }
 
 fn write_sample(psm: u32, bp: u32, bw: u32, x: u32, y: u32, k: u32, value: u32) {
@@ -374,7 +386,7 @@ fn upload(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) 
     // a hair in front of a slanted ceiling) would fail in stripes. A changed value is written to every sample as before.
     if (SCALE > 1u && (psm == 0x30u || psm == 0x31u || psm == 0x32u || psm == 0x3Au)) {
         let l = locate(psm, data[r], data[r + 1u], x, y);
-        if (((atomicLoad(&vram[l.word * SCALE * SCALE]) >> l.shift) & l.mask) == (v & l.mask)) {
+        if (((vram_load(l.word * SCALE * SCALE) >> l.shift) & l.mask) == (v & l.mask)) {
             return;
         }
     }
@@ -882,7 +894,7 @@ fn tap32(s: Setup, page: u32, n: u32, k: u32) -> u32 {
     if (in_snapshot(word)) {
         raw = scratch[(word - snapshot_lo) * SCALE * SCALE + k];
     } else {
-        raw = atomicLoad(&vram[word * SCALE * SCALE + k]);
+        raw = vram_load(word * SCALE * SCALE + k);
     }
     return convert(s, raw & s.tf.mask);
 }
@@ -1724,7 +1736,7 @@ fn snapshot(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let run = prm(3u) * SCALE * SCALE;
     let at = (i / run) * prm(2u) * SCALE * SCALE + i % run;
-    scratch[at] = atomicLoad(&vram[prm(0u) * SCALE * SCALE + at]);
+    scratch[at] = vram_load(prm(0u) * SCALE * SCALE + at);
 }
 
 @compute @workgroup_size(64)
@@ -1733,7 +1745,7 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= 1048576u) {
         return;
     }
-    scratch[i] = atomicLoad(&vram[i * SCALE * SCALE]);
+    scratch[i] = vram_load(i * SCALE * SCALE);
 }
 
 @compute @workgroup_size(TILE, ROWS)

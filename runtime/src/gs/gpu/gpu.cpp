@@ -138,13 +138,18 @@ std::uint64_t g_params_size = 0, g_data_size = 0;
 WGPUBindGroupLayout g_layout = nullptr;
 WGPUPipelineLayout g_pipeline_layout = nullptr;
 WGPUBindGroup g_group = nullptr;
-WGPUComputePipeline g_pipelines[kPipelines] = {};
+// Every program comes in two builds of gs.wgsl (non_atomic_text, build_of): [kAtomic] as the text is, every access to graphics memory atomic, and
+// [kNonAtomic] with plain reads and writes. The atomic build has only the programs that write graphics memory (upload, copy_write, raster); the
+// non-atomic build has all of them, or none when it is off (PS2_GPU_NONATOMIC, compile_pipelines) or the text cannot be swapped (a shader from
+// PS2_GS_SHADER without the marked lines), and then the atomic build has all of them and runs everything.
+enum Build { kAtomic, kNonAtomic, kBuilds };
+WGPUComputePipeline g_pipelines[kBuilds][kPipelines] = {};
 // The draw program with mipmap levels (HAS_MIP = true in gs.wgsl) takes as long to translate as all the others together on FXC, so it is built
 // in the background after the plain programs; a batch that needs it waits for it (pipeline_of), every other batch never does.
-WGPUComputePipeline g_raster_mip = nullptr;
+WGPUComputePipeline g_raster_mip[kBuilds] = {};
 // The draw program for batches whose tile lists are kept per strip (PS2_GPU_STRIPS, STRIPS in gs.wgsl), plain and with mipmap levels (built with
 // g_raster_mip); nullptr without strips.
-WGPUComputePipeline g_raster_strips = nullptr, g_raster_strips_mip = nullptr;
+WGPUComputePipeline g_raster_strips[kBuilds] = {}, g_raster_strips_mip[kBuilds] = {};
 std::thread *g_raster_mip_thread = nullptr;  // never destroyed: a running thread's destructor at exit would end the program
 std::atomic<bool> g_raster_mip_ready{false};
 std::mutex g_raster_mip_lock;
@@ -155,12 +160,29 @@ struct Command {
     std::uint32_t param;
     bool mip = false;  // kRaster only: the batch carries a mipmap table, so it needs the draw program built with HAS_MIP (g_raster_mip)
     bool strips = false;  // kRaster only: the batch's tile lists are kept per strip (g_raster_strips)
+    // kUpload, kCopyWrite, kRaster: every thread writes whole words of graphics memory that no other thread of the command writes (32- and 24-bit
+    // pixels only), so the build without atomics may run it
+    bool own_words = false;
 };
+
+// Whether the threads of a command that writes pixels of format `psm` each write whole words of their own: one pixel is one word only in the 32-
+// and 24-bit formats. In the 16-, 8- and 4-bit ones a word holds several pixels, which neighbouring threads, or the threads of two tiles (a
+// 16-bit word holds pixels 8 apart), change at the same time.
+bool whole_words(std::uint32_t psm) { return psm == PSMCT32 || psm == PSMCT24 || psm == PSMZ32 || psm == PSMZ24; }
+
+// The build of gs.wgsl a command runs: the non-atomic one for every command that only reads graphics memory and for the writers whose threads keep
+// to words of their own, the atomic one for the other writers (and for everything without a non-atomic build).
+Build build_of(const Command &c) {
+    if (!g_pipelines[kNonAtomic][kRaster]) return kAtomic;
+    const bool writes = c.pipeline == kUpload || c.pipeline == kCopyWrite || c.pipeline == kRaster;
+    return !writes || c.own_words ? kNonAtomic : kAtomic;
+}
 
 // The program a draw command runs. A batch with a mipmap table runs the HAS_MIP program, and waits here, once, until it is built.
 WGPUComputePipeline pipeline_of(const Command &c) {
-    if (c.pipeline != kRaster) return g_pipelines[c.pipeline];
-    if (!c.mip) return c.strips ? g_raster_strips : g_pipelines[kRaster];
+    const Build b = build_of(c);
+    if (c.pipeline != kRaster) return g_pipelines[b][c.pipeline];
+    if (!c.mip) return c.strips ? g_raster_strips[b] : g_pipelines[b][kRaster];
     if (!g_raster_mip_ready.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(g_raster_mip_lock);
         if (!g_raster_mip_ready.load(std::memory_order_acquire)) {
@@ -170,8 +192,8 @@ WGPUComputePipeline pipeline_of(const Command &c) {
             std::fprintf(stderr, "[gpu] waited %.0f ms for the mipmap draw program\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         }
     }
-    if (c.strips) return g_raster_strips_mip ? g_raster_strips_mip : g_raster_strips;
-    return g_raster_mip ? g_raster_mip : g_pipelines[kRaster];
+    if (c.strips) return g_raster_strips_mip[b] ? g_raster_strips_mip[b] : g_raster_strips[b];
+    return g_raster_mip[b] ? g_raster_mip[b] : g_pipelines[b][kRaster];
 }
 
 struct CommandInfo {
@@ -894,10 +916,10 @@ std::uint32_t push_params(const std::initializer_list<std::uint32_t> values) {
     return static_cast<std::uint32_t>(g_param_records.size() - 1);
 }
 
-void dispatch_linear(Pipeline p, std::uint32_t items, std::uint32_t param) {
+void dispatch_linear(Pipeline p, std::uint32_t items, std::uint32_t param, bool own_words = false) {
     const std::uint32_t groups = (items + 63) / 64;
     if (!groups) return;
-    g_commands.push_back({p, std::min(groups, 1024u), (groups + 1023) / 1024, param});
+    g_commands.push_back({p, std::min(groups, 1024u), (groups + 1023) / 1024, param, false, false, own_words});
 }
 
 constexpr std::uint32_t kCacheWords = 4u << 20;
@@ -2984,7 +3006,10 @@ void flush_batch() {
     }
     if (g_bench.capturing && hw::enabled()) hw::capture_batch(static_cast<std::uint32_t>(g_bench.subs.size()), static_cast<std::uint32_t>(g_commands.size()), b.prims.data(), prims, b.setups.data(), static_cast<std::uint32_t>(b.setups.size() / kSetupWords));
     const std::uint32_t groups = raster_groups(lists);
-    g_commands.push_back({kRaster, std::min(groups, 1024u), (groups + 1023) / 1024, param, mip_offset != 0xFFFFFFFFu, lists.strips || g_split});
+    // Every set-up of a batch has the same frame and depth buffer (gs.wgsl, raster), so the batch writes whole words of its own pixels when both are 32- or
+    // 24-bit, or the depth is never written.
+    const bool own_words = whole_words(b.fpsm) && (!b.zwrite || whole_words(b.zpsm));
+    g_commands.push_back({kRaster, std::min(groups, 1024u), (groups + 1023) / 1024, param, mip_offset != 0xFFFFFFFFu, lists.strips || g_split, own_words});
     g_shape_params.push_back(param);
     if (job) {  // the helper has the records; the slots wait for its numbers
         job->param = param;
@@ -3072,6 +3097,9 @@ void emit_pre() {
             ++j;
         }
         const std::uint32_t count = static_cast<std::uint32_t>(j - i);
+        // The records of one command never overlap (uploads_overlap above), so its threads write whole words of their own when every record's pixels are 32- or 24-bit
+        bool own_words = !clut;
+        for (std::size_t k = i; k < j && own_words; ++k) own_words = whole_words(g_pre[k].rec[2]);
         if (!clut && g_upload_blocks) {  // the uploads in 8 x 8 squares (upload in gs.wgsl, prm(3) = 1), when every record allows it
             bool fits = true;
             for (std::size_t k = i; k < j && fits; ++k) fits = upload_in_squares(g_pre[k].rec);
@@ -3096,7 +3124,7 @@ void emit_pre() {
                     hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
                     for (std::size_t k = i; k < j; ++k) hw::live_writer(g_pre[k].range.lo, g_pre[k].range.hi);
                 }
-                if (squares) g_commands.push_back({kUpload, std::min(squares, 1024u), (squares + 1023) / 1024, push_params({offset, count, squares, 1})});
+                if (squares) g_commands.push_back({kUpload, std::min(squares, 1024u), (squares + 1023) / 1024, push_params({offset, count, squares, 1}), false, false, own_words});
                 i = j;
                 continue;
             }
@@ -3117,7 +3145,7 @@ void emit_pre() {
         }
         const std::size_t before = g_commands.size();
         if (clut) g_commands.push_back({kLoadClut, (count + 15) / 16, 1, push_params({offset, count})});  // one workgroup per 16 palette loads (CLUT_CHUNK in gs.wgsl)
-        else dispatch_linear(kUpload, total, push_params({offset, count, total}));
+        else dispatch_linear(kUpload, total, push_params({offset, count, total}), own_words);
         if (g_bench.capturing && hw::enabled() && g_commands.size() > before) {
             Range both;
             for (std::size_t k = i; k < j; ++k) both.add(g_pre[k].range.lo, g_pre[k].range.hi);
@@ -3697,6 +3725,7 @@ void submit(WGPUTextureView present_view = nullptr) {
     }
     Pipeline current = kPipelines;
     bool current_mip = false, current_strips = false;  // a batch kept per strip runs another program (g_raster_strips)
+    Build current_build = kBuilds;
     ++g_submits;
     ++g_total_passes;
     static const unsigned skip = [] {  // PS2_GPU_SKIP=raster,snapshot: leave these kinds of work out (the picture is wrong; only to see what they cost)
@@ -3716,12 +3745,14 @@ void submit(WGPUTextureView present_view = nullptr) {
         ++command_index;
         ++g_dispatches[c.pipeline];
         if (skip & (1u << c.pipeline)) continue;
-        if (c.pipeline != current || c.mip != current_mip || c.strips != current_strips) {
+        const Build build = build_of(c);
+        if (c.pipeline != current || c.mip != current_mip || c.strips != current_strips || build != current_build) {
             wt::Scope s(wt::kSetPipeline);
             wgpuComputePassEncoderSetPipeline(pass, pipeline_of(c));
             current = c.pipeline;
             current_mip = c.mip;
             current_strips = c.strips;
+            current_build = build;
         }
         const std::uint32_t offset = c.param * kParamStride;
         {
@@ -4111,7 +4142,7 @@ void bench_classes(const std::vector<BenchBuffers> &bufs, unsigned reps) {
 // The card path's replay of the captured frame; `vram` is the memory after the painter's replay of the same frame.
 void bench_card(const std::vector<std::uint32_t> &vram, std::vector<BenchBuffers> &bufs, unsigned reps, void (*shot)(const char *)) {
     hw::Context ctx{g_device, g_queue, g_vram, g_tables, g_clut, g_scratch, g_cache, g_layout, {}, kUpload, kLoadClut, kRaster, kDecode, kSnapshot, g_scale, g_bench.vram_copy, bytes_of_vram(), kGsShader};
-    ctx.pipelines.assign(g_pipelines, g_pipelines + kPipelines);
+    for (int k = 0; k < kPipelines; ++k) ctx.pipelines.push_back(g_pipelines[kAtomic][k] ? g_pipelines[kAtomic][k] : g_pipelines[kNonAtomic][k]);
     ctx.read_vram = [](std::vector<std::uint32_t> &out) {
         out.resize(static_cast<std::size_t>(kMemorySize / 4) * g_scale * g_scale);
         read_back(g_vram, out.size() * 4, out.data());
@@ -4975,6 +5006,26 @@ bool init(Mode m) {
     return true;
 }
 
+// The text of the non-atomic build of gs.wgsl (Build, at g_pipelines): the four lines its top marks "atomic" (graphics memory and the three functions
+// that alone read and write it) swapped for plain ones. Empty when one of them is missing or something else still uses graphics memory
+// atomically (a shader from PS2_GS_SHADER written before them).
+std::string non_atomic_text(std::string_view text) {
+    static const char *const kSwaps[][2] = {
+        {"var<storage, read_write> vram: array<atomic<u32>>;", "var<storage, read_write> vram: array<u32>;"},
+        {"fn vram_load(i: u32) -> u32 { return atomicLoad(&vram[i]); }", "fn vram_load(i: u32) -> u32 { return vram[i]; }"},
+        {"fn vram_store(i: u32, v: u32) { atomicStore(&vram[i], v); }", "fn vram_store(i: u32, v: u32) { vram[i] = v; }"},
+        {"fn vram_xor(i: u32, v: u32) { atomicXor(&vram[i], v); }", "fn vram_xor(i: u32, v: u32) { vram[i] = vram[i] ^ v; }"},
+    };
+    std::string out(text);
+    for (const auto &swap : kSwaps) {
+        const std::size_t at = out.find(swap[0]);
+        if (at == std::string::npos || out.find(swap[0], at + 1) != std::string::npos) return {};
+        out.replace(at, std::strlen(swap[0]), swap[1]);
+    }
+    if (out.find("&vram[") != std::string::npos) return {};  // an atomic use the swaps missed (every atomic function takes the word's address)
+    return out;
+}
+
 static bool compile_pipelines() {
     // PS2_GS_SHADER=<file>: use this WGSL text instead of the built-in one (shader experiments without a rebuild)
     std::string shader_text;
@@ -4994,33 +5045,56 @@ static bool compile_pipelines() {
             std::fprintf(stderr, "[gpu] PS2_GS_SHADER: cannot read %s, using the built-in shader\n", path.c_str());
         }
     }
-    WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
-    source.code = shader_text.empty() ? view(kGsShader) : WGPUStringView{shader_text.data(), shader_text.size()};
-    WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-    md.nextInChain = &source.chain;
+    const std::string_view text = shader_text.empty() ? std::string_view(kGsShader) : std::string_view(shader_text);
+    // PS2_GPU_NONATOMIC=0 / 1: the non-atomic build (Build, at g_pipelines) off or on. On by default only in an Android build, where it was measured (the AYN
+    // Thor's Adreno 740, the draw program 20 % faster); elsewhere every command runs the atomic build and the start translates no second draw program
+    // (FXC takes long over each).
+#ifdef __ANDROID__
+    const bool want_non_atomic = os::env("PS2_GPU_NONATOMIC") != "0";
+#else
+    const bool want_non_atomic = os::env("PS2_GPU_NONATOMIC") == "1";
+#endif
+    const std::string non_atomic = want_non_atomic ? non_atomic_text(text) : std::string();  // empty: every program is built atomic only
+    if (want_non_atomic && non_atomic.empty()) std::fprintf(stderr, "[gpu] the shader lacks the marked atomic lines, so every command runs with atomic access to graphics memory\n");
+    if (!non_atomic.empty()) std::fprintf(stderr, "[gpu] non-atomic access to graphics memory where no two threads share a word (PS2_GPU_NONATOMIC=0 turns it off)\n");
     // DXC and the other compilers fuse a*b+c differently; with DXC the shader spells the fused sums out (EXPLICIT_FMA in gs.wgsl).
     const bool explicit_fma = g_dx12_compiler && std::strcmp(g_dx12_compiler, "DXC") == 0 && os::env("PS2_EXPLICIT_FMA") != "0";
     if (explicit_fma) std::fprintf(stderr, "[gpu] shader sums written as fma() (DXC)\n");
     const auto compile_start = std::chrono::steady_clock::now();
-#ifdef __EMSCRIPTEN__
-    WGPUShaderModule module = wgpuDeviceCreateShaderModule(g_device, &md);
-#else
+#ifndef __EMSCRIPTEN__
     // wgpu normally adds its own run-time checks to the shader: every buffer index clamped where the graphics API does not
     // bound it already, and a counter in every loop that breaks out after very many rounds. gs.wgsl keeps its indices inside
     // its buffers itself (the explicit bounds there) and all its loops end, so PS2_GPU_TRUSTED=1 makes
-    // the built-in draw program without them (wgpu-native's wgpuDeviceCreateShaderModuleTrusted). On by default only for Intel graphics on Windows (trusted.hpp), where it was measured (a laptop); a shader loaded with PS2_GS_SHADER always keeps the checks.
+    // the built-in draw program without them (wgpu-native's wgpuDeviceCreateShaderModuleTrusted). On by default only for Intel graphics on Windows and Adreno on Android (trusted.hpp), where it was measured; a shader loaded with PS2_GS_SHADER always keeps the checks.
 #ifdef _WIN32
     const bool is_windows = true;
 #else
     const bool is_windows = false;
 #endif
+#ifdef __ANDROID__
+    const bool is_android = true;
+#else
+    const bool is_android = false;
+#endif
     const char *trusted_why = "";
     // (PS2_GS_SHADER_TRUSTED=1 lets a shader loaded from a file go without them too, so a shader experiment is timed as the built-in one runs)
     const bool trusted = (shader_text.empty() || os::env("PS2_GS_SHADER_TRUSTED") == "1") &&
-                         trusted_shader(g_vendor_id, is_windows, os::env("PS2_GPU_TRUSTED"), &trusted_why);
+                         trusted_shader(g_vendor_id, is_windows, is_android, os::env("PS2_GPU_TRUSTED"), &trusted_why);
     if (trusted) std::fprintf(stderr, "[gpu] draw program without wgpu's run-time checks (%s)\n", trusted_why);
-    WGPUShaderModule module = trusted ? wgpuDeviceCreateShaderModuleTrusted(g_device, &md, WGPUShaderRuntimeChecks_None) : wgpuDeviceCreateShaderModule(g_device, &md);
 #endif
+    const auto create_module = [&](std::string_view code) -> WGPUShaderModule {
+        if (code.empty()) return nullptr;
+        WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
+        source.code = WGPUStringView{code.data(), code.size()};
+        WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        md.nextInChain = &source.chain;
+#ifdef __EMSCRIPTEN__
+        return wgpuDeviceCreateShaderModule(g_device, &md);
+#else
+        return trusted ? wgpuDeviceCreateShaderModuleTrusted(g_device, &md, WGPUShaderRuntimeChecks_None) : wgpuDeviceCreateShaderModule(g_device, &md);
+#endif
+    };
+    const std::array<WGPUShaderModule, kBuilds> modules = {create_module(text), create_module(non_atomic)};
     // a shader loaded with PS2_GS_SHADER may lack the later constants; TILE, EXPLICIT_FMA, SHARP, EDGE_CLAMP and HAS_MIP are listed only when it declares them
     const bool has_tile = shader_text.empty() || shader_text.find("override TILE") != std::string::npos;
     const bool has_fma = shader_text.empty() || shader_text.find("override EXPLICIT_FMA") != std::string::npos;
@@ -5046,10 +5120,10 @@ static bool compile_pipelines() {
     const bool edges = g_scale_edges;
     // `mip`: the draw program that reads mipmap levels (HAS_MIP in gs.wgsl); without it the program is the plain one. `strips`: the draw program for
     // lists per strip (STRIPS in gs.wgsl, PS2_GPU_STRIPS)
-    auto make_pipeline = [=](int entry, bool mip, bool strips = false) {
+    auto make_pipeline = [=](Build build, int entry, bool mip, bool strips = false) {
         WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
         cd.layout = g_pipeline_layout;
-        cd.compute.module = module;
+        cd.compute.module = modules[build];
         cd.compute.entryPoint = view(kEntryPoints[entry]);
         // a shader loaded with PS2_GS_SHADER may lack the later constants; each is listed only when the shader declares it
         WGPUConstantEntry constants[9];
@@ -5082,27 +5156,37 @@ static bool compile_pipelines() {
         delete g_raster_mip_thread;
         g_raster_mip_thread = nullptr;
     }
-    if (g_raster_mip) wgpuComputePipelineRelease(g_raster_mip);
-    if (g_raster_strips) wgpuComputePipelineRelease(g_raster_strips);
-    if (g_raster_strips_mip) wgpuComputePipelineRelease(g_raster_strips_mip);
-    for (int i = 0; i < kPipelines; ++i) {
-        if (g_pipelines[i]) wgpuComputePipelineRelease(g_pipelines[i]);
-        g_pipelines[i] = nullptr;
+    const auto release = [](WGPUComputePipeline &p) {
+        if (p) wgpuComputePipelineRelease(p);
+        p = nullptr;
+    };
+    for (int b = 0; b < kBuilds; ++b) {
+        release(g_raster_mip[b]);
+        release(g_raster_strips[b]);
+        release(g_raster_strips_mip[b]);
+        for (int i = 0; i < kPipelines; ++i) release(g_pipelines[b][i]);
     }
-    g_raster_mip = nullptr;
-    g_raster_strips = g_raster_strips_mip = nullptr;
     g_raster_mip_ready.store(true, std::memory_order_release);  // nothing to wait for unless the thread below starts
-    // the module is released by whoever finishes last: this function after the plain programs, the thread after its one
+    // the modules are released by whoever finishes last: this function after the plain programs, the thread after its one
     auto users = std::make_shared<std::atomic<int>>(has_mip ? 2 : 1);
-    const auto release_module = [users, module]() {
-        if (users->fetch_sub(1) == 1) wgpuShaderModuleRelease(module);
+    const auto release_module = [users, modules]() {
+        if (users->fetch_sub(1) == 1)
+            for (WGPUShaderModule m : modules)
+                if (m) wgpuShaderModuleRelease(m);
     };
     const bool strips = g_strips || g_split;
-    const auto build_mip = [make_pipeline, release_module, strips]() {
+    const bool two = modules[kNonAtomic] != nullptr;
+    // the programs each build has (the Build comment at g_pipelines): the atomic one only the writers when the non-atomic one has the rest
+    const auto wanted = [two](Build b, int entry) { return b == kNonAtomic ? two : !two || entry == kUpload || entry == kCopyWrite || entry == kRaster; };
+    const auto build_mip = [make_pipeline, release_module, strips, wanted]() {
         const auto start = std::chrono::steady_clock::now();
-        g_raster_mip = make_pipeline(kRaster, true);
-        if (strips) g_raster_strips_mip = make_pipeline(kRaster, true, true);
-        std::fprintf(stderr, "[gpu] mipmap draw program %s in %.0f ms\n", g_raster_mip ? "compiled" : "FAILED (levels are ignored)", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        bool failed = false;
+        for (Build b : {kAtomic, kNonAtomic}) {
+            if (!wanted(b, kRaster)) continue;
+            failed = !(g_raster_mip[b] = make_pipeline(b, kRaster, true)) || failed;
+            if (strips) g_raster_strips_mip[b] = make_pipeline(b, kRaster, true, true);
+        }
+        std::fprintf(stderr, "[gpu] mipmap draw program %s in %.0f ms\n", failed ? "FAILED (levels are ignored)" : "compiled", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         release_module();
     };
 #ifndef __EMSCRIPTEN__
@@ -5111,12 +5195,15 @@ static bool compile_pipelines() {
         g_raster_mip_thread = new std::thread(build_mip);
     }
 #endif
-    for (int i = 0; i < kPipelines; ++i) {
-        g_pipelines[i] = make_pipeline(i, false);
-        if (!g_pipelines[i]) return false;
-    }
-    if (strips && !(g_raster_strips = make_pipeline(kRaster, false, true))) return false;
-    std::fprintf(stderr, "[gpu] %d shaders compiled in %.0f ms\n", kPipelines, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compile_start).count());
+    int built = 0;
+    for (Build b : {kAtomic, kNonAtomic})
+        for (int i = 0; i < kPipelines; ++i) {
+            if (!wanted(b, i)) continue;
+            if (!(g_pipelines[b][i] = make_pipeline(b, i, false))) return false;
+            ++built;
+            if (i == kRaster && strips && !(g_raster_strips[b] = make_pipeline(b, kRaster, false, true))) return false;
+        }
+    std::fprintf(stderr, "[gpu] %d shaders compiled in %.0f ms\n", built, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compile_start).count());
 #ifdef __EMSCRIPTEN__
     if (has_mip) build_mip();  // the browser build has no threads
 #endif
@@ -5467,7 +5554,7 @@ void local_copy(const State &s) {
                                              static_cast<std::uint32_t>(pos >> 32) & 0x7FFu, static_cast<std::uint32_t>(pos >> 48) & 0x7FFu, w, h,
                                              static_cast<std::uint32_t>(pos >> 59) & 3u});
     dispatch_linear(kCopyRead, w * h * g_scale * g_scale, read);
-    dispatch_linear(kCopyWrite, w * h * g_scale * g_scale, write);
+    dispatch_linear(kCopyWrite, w * h * g_scale * g_scale, write, whole_words(static_cast<std::uint32_t>(buf >> 56) & 0x3Fu));
 }
 
 void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
