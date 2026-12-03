@@ -103,11 +103,112 @@ final class SphereGridView extends View {
     private byte[] baseTypes;  // what the full-grid picture shows (GridArt.baseTypes)
     // the camera gliding to where a character went
     private float panFromX, panFromY, panToX, panToY;
+    private final float[] walkPoint = new float[3];
     private long panStart = -1;
     private static final int PAN_MS = 800;
     private final ArrayList<Effect> effects = new ArrayList<>();
     private final int[] moveFrom = {-1, -1, -1, -1, -1, -1, -1};
     private final long[] moveStart = new long[7];
+    // a walk along the links (Move here): the way as points in grid units (arcs as several), where each node's part starts, the nodes
+    private final float[][] walkX = new float[7][], walkY = new float[7][];
+    private final int[][] walkPart = new int[7][], walkNodes = new int[7][];
+    private final long[] walkStart = new long[7];
+    private final int[] walkStepMs = new int[7], walkLastStep = new int[7];
+    private int follow = -1;  // the character the camera keeps in the middle while they walk
+
+    /** How long one step from node to node takes on the map, for a walk of `steps` (the whole walk at most about 2.4 s). */
+    static int stepMs(int steps) {
+        return Math.max(110, Math.min(260, 2400 / Math.max(1, steps)));
+    }
+
+    /**
+     * Character `k` walks `way` (nodes, from where they stand to where they go) along the links, the camera with them: call before
+     * the save data shows them at the end (refreshLive then leaves the walk to this instead of a straight slide).
+     */
+    void walk(int k, int[] way) {
+        if (way == null || way.length < 2 || k < 0 || k > 6 || count == 0) return;
+        java.util.ArrayList<float[]> pts = new java.util.ArrayList<>();
+        int[] part = new int[way.length];
+        pts.add(new float[]{nodeX[way[0]], nodeY[way[0]]});
+        for (int s = 1; s < way.length; ++s) {
+            part[s - 1] = pts.size() - 1;
+            int u = way[s - 1], v = way[s], arc = -1;
+            for (int i = 0; i < linkA.length; ++i)
+                if ((linkA[i] == u && linkB[i] == v) || (linkA[i] == v && linkB[i] == u)) {
+                    arc = linkArc[i];
+                    break;
+                }
+            if (arc < 0 || arc >= count) {
+                pts.add(new float[]{nodeX[v], nodeY[v]});
+                continue;
+            }
+            // round the node the arc goes round, from u to v the short way
+            double ox = nodeX[arc], oy = nodeY[arc];
+            double a1 = Math.atan2(nodeY[u] - oy, nodeX[u] - ox), a2 = Math.atan2(nodeY[v] - oy, nodeX[v] - ox), sweep = a2 - a1;
+            while (sweep > Math.PI) sweep -= 2 * Math.PI;
+            while (sweep < -Math.PI) sweep += 2 * Math.PI;
+            double r1 = Math.hypot(nodeX[u] - ox, nodeY[u] - oy), r2 = Math.hypot(nodeX[v] - ox, nodeY[v] - oy);
+            for (int j = 1; j <= 12; ++j) {
+                double t = j / 12.0, a = a1 + sweep * t, rr = r1 + (r2 - r1) * t;
+                pts.add(new float[]{(float) (ox + Math.cos(a) * rr), (float) (oy + Math.sin(a) * rr)});
+            }
+        }
+        part[way.length - 1] = pts.size() - 1;
+        float[] xs = new float[pts.size()], ys = new float[pts.size()];
+        for (int i = 0; i < xs.length; ++i) {
+            xs[i] = pts.get(i)[0];
+            ys[i] = pts.get(i)[1];
+        }
+        walkX[k] = xs;
+        walkY[k] = ys;
+        walkPart[k] = part;
+        walkNodes[k] = way.clone();
+        walkStepMs[k] = stepMs(way.length - 1);
+        walkStart[k] = SystemClock.uptimeMillis();
+        walkLastStep[k] = 0;
+        moveFrom[k] = -1;
+        follow = k;
+        panStart = -1;
+        invalidate();
+    }
+
+    /** Where character k is on their walk now (grid units, into out), how far (0 to 1); -1 when the walk is over. */
+    private float walkAt(int k, long now, float[] out) {
+        final int steps = walkNodes[k].length - 1;
+        float m = (now - walkStart[k]) / (float) (steps * walkStepMs[k]);
+        if (m >= 1f) return -1f;
+        m = Math.max(0f, m);
+        int step = Math.min(steps - 1, (int) (m * steps));
+        float local = m * steps - step;
+        local = local * local * (3 - 2 * local);  // ease in and out of each node
+        int i0 = walkPart[k][step], i1 = walkPart[k][step + 1];
+        float f = i0 + (i1 - i0) * local;
+        int a = Math.min(i1, (int) Math.floor(f)), b = Math.min(i1, a + 1);
+        float t = f - a;
+        out[0] = walkX[k][a] + (walkX[k][b] - walkX[k][a]) * t;
+        out[1] = walkY[k][a] + (walkY[k][b] - walkY[k][a]) * t;
+        out[2] = f;  // where on the points
+        return m;
+    }
+
+    /** The way walked so far: a glowing line in the character's colour along the points, to where they are now. */
+    private void drawWalked(Canvas c, int k, float upTo, float hx, float hy, float r) {
+        final int col = CHARACTER_COLOURS[k], cr = Color.red(col), cg = Color.green(col), cb = Color.blue(col);
+        path.reset();
+        path.moveTo(sx(walkX[k][0]), sy(walkY[k][0]));
+        for (int i = 1; i <= (int) upTo && i < walkX[k].length; ++i) path.lineTo(sx(walkX[k][i]), sy(walkY[k][i]));
+        path.lineTo(hx, hy);
+        line.setStrokeJoin(Paint.Join.ROUND);
+        line.setColor(Color.argb(120, cr, cg, cb));
+        line.setStrokeWidth(Math.max(8f, r * 1.1f));
+        c.drawPath(path, line);
+        line.setColor(Color.argb(235, cr, cg, cb));
+        line.setStrokeWidth(Math.max(4f, r * 0.42f));
+        c.drawPath(path, line);
+        line.setColor(Color.argb(230, 255, 255, 255));
+        line.setStrokeWidth(Math.max(1.5f, r * 0.13f));
+        c.drawPath(path, line);
+    }
 
     SphereGridView(Context c) {
         super(c);
@@ -370,7 +471,8 @@ final class SphereGridView extends View {
             int v = (p[2 * k] & 0xFF) | (p[2 * k + 1] & 0xFF) << 8;
             if (v != positions[k]) {
                 changed = true;
-                if (!first && positions[k] < count) {  // slide there
+                boolean walking = walkNodes[k] != null && walkNodes[k][walkNodes[k].length - 1] == v;
+                if (!first && positions[k] < count && !walking) {  // slide there (a jump: Warp, Teleport...)
                     moveFrom[k] = positions[k];
                     moveStart[k] = SystemClock.uptimeMillis();
                 }
@@ -608,7 +710,34 @@ final class SphereGridView extends View {
             for (int k = 0; k < 7; ++k) {
                 if ((k == who) != (pass == 1) || positions[k] >= count || !FfxMenu.joined(k)) continue;
                 float x = sx(nodeX[positions[k]]), y = sy(nodeY[positions[k]]);
-                if (moveFrom[k] >= 0) {
+                if (walkNodes[k] != null) {
+                    float m = walkAt(k, now, walkPoint);
+                    if (m < 0f) {  // there
+                        effects.add(new Effect(walkNodes[k][walkNodes[k].length - 1], CHARACTER_COLOURS[k], now, false));
+                        walkNodes[k] = null;
+                        if (follow == k) follow = -1;
+                        animating = true;
+                    } else {
+                        animating = true;
+                        int steps = walkNodes[k].length - 1, step = Math.min(steps, (int) (m * steps + 0.02f));
+                        for (; walkLastStep[k] < step; ++walkLastStep[k]) {  // a node passed: it lights up
+                            int passed = walkNodes[k][walkLastStep[k] + 1];
+                            if (walkLastStep[k] + 1 < steps) effects.add(new Effect(passed, CHARACTER_COLOURS[k], now, false));
+                        }
+                        x = sx(walkPoint[0]);
+                        y = sy(walkPoint[1]);
+                        drawWalked(c, k, walkPoint[2], x, y, r);
+                        drawGlow(c, x, y, r * 1.05f, CHARACTER_COLOURS[k], 240);
+                        fx.setShader(new RadialGradient(x, y, r * 1.2f, new int[]{Color.argb(240, 255, 255, 255), 0}, null, Shader.TileMode.CLAMP));
+                        c.drawCircle(x, y, r * 1.2f, fx);
+                        fx.setShader(null);
+                        if (follow == k) {  // the camera keeps them in the middle, a little behind
+                            float tx = getWidth() / 2f - walkPoint[0] * scale, ty = getHeight() / 2f - walkPoint[1] * scale;
+                            offX += (tx - offX) * 0.22f;
+                            offY += (ty - offY) * 0.22f;
+                        }
+                    }
+                } else if (moveFrom[k] >= 0) {
                     float m = (now - moveStart[k]) / (float) MOVE_MS;
                     if (m >= 1f) {
                         effects.add(new Effect(positions[k], CHARACTER_COLOURS[k], now, false));  // arrived

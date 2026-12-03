@@ -893,11 +893,11 @@ final class FfxMenu extends FrameLayout {
         };
     }
 
-    /** The game's step sound once per node along a move (the map's slide takes about MOVE_MS), at most eight. */
+    /** The game's step sound as the map's walk reaches each node (SphereGridView.stepMs apart). */
     private void moveSounds(int steps) {
-        steps = Math.max(1, Math.min(8, steps));
-        final int every = Math.max(90, 800 / steps);
-        for (int k = 0; k < steps; ++k) postDelayed(() -> gameSound(SOUND_MOVE), (long) k * every);
+        steps = Math.max(1, steps);
+        final int every = SphereGridView.stepMs(steps);
+        for (int k = 0; k < steps; ++k) postDelayed(() -> gameSound(SOUND_MOVE), (long) (k + 1) * every - every / 3);
     }
 
     private void nodePicked(int node) {
@@ -968,10 +968,11 @@ final class FfxMenu extends FrameLayout {
         sphereMove.setVisibility(View.GONE);
         sphereOther.setVisibility(View.GONE);
         final int[] stepsOut = new int[1];
+        final int[][] wayOut = new int[1][];
         if (!activate) {
             int[] cost = new int[1];
-            int[] way = SphereActions.cheapestPath(sphereGrid, who, sphereGrid.position(who), node, cost);
-            stepsOut[0] = way == null ? 1 : way.length - 1;
+            wayOut[0] = SphereActions.cheapestPath(sphereGrid, who, sphereGrid.position(who), node, cost);
+            stepsOut[0] = wayOut[0] == null ? 1 : wayOut[0].length - 1;
         }
         final boolean[] done = new boolean[1];
         host.presses().execute(() -> {
@@ -990,10 +991,13 @@ final class FfxMenu extends FrameLayout {
                 busy = false;
                 if (done[0]) {
                     if (activate) gameSound(SOUND_ACTIVATE);
-                    else moveSounds(stepsOut[0]);
+                    else {  // along the links, node by node, the camera with them
+                        sphereGrid.walk(who, wayOut[0]);
+                        moveSounds(stepsOut[0]);
+                    }
                 } else if (!text.isEmpty()) gameSound(SOUND_ERROR);
                 sphereGrid.refreshLive();
-                if (!activate) sphereGrid.glideTo(sphereGrid.position(who));
+                if (!activate && (!done[0] || wayOut[0] == null)) sphereGrid.glideTo(sphereGrid.position(who));
                 help.setText(text);
                 updateSphereButtons(sphereGrid.picked());
             });
