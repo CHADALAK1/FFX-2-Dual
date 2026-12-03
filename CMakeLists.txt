@@ -644,6 +644,14 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2depthtriptest PRIVATE synchronization)
     endif()
+    # uploads of every pixel format against the software renderer, a word per thread and joined or not (runtime/src/gs/gpu): ninja ps2uploadwordstest,
+    # then python tests/upload_words.py
+    add_executable(ps2uploadwordstest EXCLUDE_FROM_ALL tests/upload_words.cpp)
+    target_include_directories(ps2uploadwordstest PRIVATE runtime/src)
+    target_link_libraries(ps2uploadwordstest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2uploadwordstest PRIVATE synchronization)
+    endif()
     # when the VIF1 and GIF channel ends come in Airblade's start-up sequence (issue #110), and a program acknowledge that eats a pending end: ninja ps2airbladedmatest
     add_executable(ps2airbladedmatest EXCLUDE_FROM_ALL tests/airblade_dma_order.cpp)
     target_include_directories(ps2airbladedmatest PRIVATE runtime/src)

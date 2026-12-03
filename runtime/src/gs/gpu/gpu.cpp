@@ -174,7 +174,7 @@ struct Command {
     bool mip = false;  // kRaster only: the batch carries a mipmap table, so it needs the draw program built with HAS_MIP (g_raster_mip)
     bool strips = false;  // kRaster only: the batch's tile lists are kept per strip (g_raster_strips)
     // kUpload, kCopyWrite, kRaster: every thread writes whole words of graphics memory that no other thread of the command writes (32- and 24-bit
-    // pixels only), so the build without atomics may run it
+    // pixels, and uploads that take a word per thread, emit_pre), so the build without atomics may run it
     bool own_words = false;
 };
 
@@ -3097,7 +3097,91 @@ bool upload_in_squares(const std::uint32_t *q) {
     return hi - lo < 512;
 }
 
+// One word of graphics memory per thread for the 16-, 8- and 4-bit pixels of an upload in squares (on by default; PS2_GPU_UPLOAD_WORDS=0 turns it off):
+// such a record runs a block of its rectangle per workgroup (upload_words in gs.wgsl), each thread putting together the 2, 4 or 8 pixels of one word,
+// where one thread per pixel changed its part of the word with an atomic read and an atomic XOR. The shader finds a word's pixels in a table that follows
+// the address tables in `tables` (T_INV in gs.wgsl, word_tables): for each format, the pixel (x | y << 8) that each place of a block holds, in memory order.
+struct WordFormat {
+    std::uint32_t psm, table, stride, wshift, hshift, bits, inv;  // the format's address table and its row length, the block's size as shifts, the table's place
+};
+constexpr WordFormat kWordFormats[] = {{PSMCT16, 4096, 64, 4, 3, 16, 0},    {PSMCT16S, 8192, 64, 4, 3, 16, 128}, {PSMZ16, 12288, 64, 4, 3, 16, 256},
+                                       {PSMZ16S, 16384, 64, 4, 3, 16, 384}, {PSMT8, 20480, 128, 4, 4, 8, 512},   {PSMT4, 28672, 128, 5, 4, 4, 768}};
+constexpr std::uint32_t kWordTables = 45056, kWordTableWords = 1280;  // T_INV in gs.wgsl; the six tables
+bool g_upload_words = false;
+bool g_word_tables = false;  // word_tables made them: the address tables were the ones the shader expects
+
+// Appends the tables to the address tables `t` (swizzle_tables). Nothing is appended, and false returned, unless every place of each format's top-left
+// block holds exactly one of its pixels (a block's layout is the same in every block of a page).
+bool word_tables(std::vector<std::uint32_t> &t) {
+    if (t.size() != kWordTables) return false;
+    std::vector<std::uint32_t> inv(kWordTableWords, ~0u);
+    for (const WordFormat &f : kWordFormats)
+        for (std::uint32_t y = 0; y < (1u << f.hshift); ++y)
+            for (std::uint32_t x = 0; x < (1u << f.wshift); ++x) {
+                const std::uint32_t off = t[f.table + y * f.stride + x];  // bytes into the page (4-bit: halves of a byte)
+                const std::uint32_t place = f.bits == 16 ? (off & 255u) >> 1 : f.bits == 8 ? off & 255u : off & 511u;
+                std::uint32_t &e = inv[f.inv + place];
+                if (e != ~0u) return false;
+                e = x | y << 8;
+            }
+    t.insert(t.end(), inv.begin(), inv.end());
+    return true;
+}
+
+// Word 15 of an upload record in squares (upload in gs.wgsl): 0 for 8 x 8 squares of pixels, else how upload_words takes its blocks.
+std::uint32_t word_mode(const std::uint32_t *q) {
+    if (!g_upload_words) return 0;
+    for (const WordFormat &f : kWordFormats)
+        if (f.psm == q[2]) return (q[10] & 0xFFu) == f.bits ? f.inv | f.wshift << 16 | f.hshift << 20 | f.bits << 24 : 0;
+    return 0;
+}
+
+// Uploads into different buffers whose pages meet go into one command when no 256-byte block of graphics memory has pixels of both (on by default;
+// PS2_GPU_UPLOAD_JOIN=0 turns it off). uploads_overlap compares their pages, so such uploads each made a command of their own, and a command costs the
+// chip about 3 us however little it does (the AYN Thor): Final Fantasy X puts some 140 small pictures a frame side by side.
+bool g_upload_join = true;
+constexpr std::uint32_t kJoinBlocks = 64;  // a larger upload is not worth listing: it keeps the page test
+constexpr std::size_t kJoinGroup = 256;    // a command that has this many uploads joins no more (each new one is compared with all of them)
+
+// The blocks an upload's rectangle reaches (block numbers, 256 bytes each), sorted; empty when they are more than kJoinBlocks or the rectangle wraps.
+void upload_blocks(const PreOp &op, std::vector<std::uint32_t> &out) {
+    out.clear();
+    if (op.x1 > 2047 || op.y1 > 2047 || op.x0 > op.x1 || op.y0 > op.y1) return;
+    const std::uint32_t psm = op.rec[2];
+    std::uint32_t bw = 8, bh = 8;
+    if (psm == PSMCT16 || psm == PSMCT16S || psm == PSMZ16 || psm == PSMZ16S) bw = 16;
+    else if (psm == PSMT8) bw = bh = 16;
+    else if (psm == PSMT4) bw = 32, bh = 16;
+    if ((op.x1 / bw - op.x0 / bw + 1) * (op.y1 / bh - op.y0 / bh + 1) > kJoinBlocks) return;
+    std::uint32_t f[5];
+    fmt_words(psm, op.rec[0], op.rec[1], f);
+    for (std::uint32_t y = op.y0 / bh; y <= op.y1 / bh; ++y)
+        for (std::uint32_t x = op.x0 / bw; x <= op.x1 / bw; ++x) out.push_back(word_at(f, x * bw, y * bh) >> 6);
+    std::sort(out.begin(), out.end());
+}
+
 void emit_pre() {
+    // the blocks of each upload (upload_blocks), made when the join first asks
+    static std::vector<std::vector<std::uint32_t>> blocks;
+    static std::vector<char> listed;
+    if (blocks.size() < g_pre.size()) blocks.resize(g_pre.size());
+    listed.assign(g_pre.size(), 0);
+    const auto blocks_of = [](std::size_t k) -> const std::vector<std::uint32_t> & {
+        if (!listed[k]) upload_blocks(g_pre[k], blocks[k]), listed[k] = 1;
+        return blocks[k];
+    };
+    // two uploads that uploads_overlap keeps apart only for their pages, into different buffers: no block has pixels of both (g_upload_join)
+    const auto apart = [&blocks_of](std::size_t a, std::size_t b) {
+        const std::uint32_t *x = g_pre[a].rec, *y = g_pre[b].rec;
+        if (!g_upload_join || (x[0] == y[0] && x[1] == y[1] && x[2] == y[2])) return false;  // one buffer: its rectangles overlap
+        const std::vector<std::uint32_t> &p = blocks_of(a), &q = blocks_of(b);
+        if (p.empty() || q.empty()) return false;
+        for (std::size_t m = 0, n = 0; m < p.size() && n < q.size();) {
+            if (p[m] == q[n]) return false;
+            p[m] < q[n] ? ++m : ++n;
+        }
+        return true;
+    };
     std::size_t i = 0;
     while (i < g_pre.size()) {
         const bool clut = g_pre[i].clut;
@@ -3105,7 +3189,7 @@ void emit_pre() {
         while (j < g_pre.size() && g_pre[j].clut == clut) {
             bool overlap = false;
             if (!clut)
-                for (std::size_t k = i; k < j && !overlap; ++k) overlap = uploads_overlap(g_pre[k], g_pre[j]);
+                for (std::size_t k = i; k < j && !overlap; ++k) overlap = uploads_overlap(g_pre[k], g_pre[j]) && !(j - i < kJoinGroup && apart(k, j));
             if (overlap) break;
             ++j;
         }
@@ -3120,19 +3204,35 @@ void emit_pre() {
                 std::uint32_t *records = g_arena.grow(count * 16u);
                 const std::uint32_t offset = static_cast<std::uint32_t>(records - g_arena.data());
                 std::uint32_t squares = 0;
+                // The command's threads also write whole words of their own when its 16-, 8- and 4-bit records each take a word per thread, unless two of
+                // them reach the same block (the parts of one image, pictures side by side in one buffer): a word on their edge has pixels of both.
+                bool own = !clut;
                 for (std::size_t k = i; k < j; ++k) {
                     const std::uint32_t *q = g_pre[k].rec;
                     std::uint32_t *r = records + (k - i) * 16;
                     std::memcpy(r, q, 11 * 4);
+                    const std::uint32_t mode = word_mode(q);
+                    const std::uint32_t ws = mode ? (mode >> 16) & 15u : 3u, hs = mode ? (mode >> 20) & 15u : 3u;  // 8 x 8 squares, or the format's blocks
                     const std::uint32_t first = q[6] / q[5], last = (q[6] + q[7] - 1) / q[5];
-                    const std::uint32_t bx0 = q[3] / 8, bx1 = (q[3] + q[5] - 1) / 8, by0 = (q[4] + first) / 8, by1 = (q[4] + last) / 8;
+                    const std::uint32_t bx0 = q[3] >> ws, bx1 = (q[3] + q[5] - 1) >> ws, by0 = (q[4] + first) >> hs, by1 = (q[4] + last) >> hs;
                     r[11] = squares;
                     r[12] = bx0;
                     r[13] = by0;
                     r[14] = bx1 - bx0 + 1;
-                    r[15] = 0;
+                    r[15] = mode;
                     squares += (bx1 - bx0 + 1) * (by1 - by0 + 1);
+                    if (!mode) {
+                        own = own && whole_words(q[2]);
+                        continue;
+                    }
+                    for (std::size_t m = i; m < k && own; ++m) {
+                        const std::uint32_t *o = records + (m - i) * 16;
+                        if (o[15] != mode || o[0] != q[0] || o[1] != q[1]) continue;  // another format or buffer: other blocks (uploads_overlap, apart)
+                        const std::uint32_t ox1 = o[12] + o[14] - 1, olast = (o[6] + o[7] - 1) / o[5], oy1 = (o[4] + olast) >> hs;
+                        own = !(o[12] <= bx1 && bx0 <= ox1 && o[13] <= by1 && by0 <= oy1);
+                    }
                 }
+                own_words = own;
                 if (g_live) {
                     hw::live_position(static_cast<std::uint32_t>(g_commands.size()));
                     for (std::size_t k = i; k < j; ++k) hw::live_writer(g_pre[k].range.lo, g_pre[k].range.hi);
@@ -5015,6 +5115,7 @@ bool init(Mode m) {
     std::vector<std::uint32_t> tables;
     swizzle_tables(tables);
     g_swizzle = tables;
+    g_word_tables = word_tables(tables);
     if (!os::env("PS2_EXACT_SELFTEST").empty()) exact_selftest();
     g_tables = make_buffer(tables.size() * 4, WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
     wgpuQueueWriteBuffer(g_queue, g_tables, 0, tables.data(), tables.size() * 4);
@@ -5176,6 +5277,9 @@ static bool compile_pipelines() {
     if (g_split) std::fprintf(stderr, "[gpu] split tiles: a workgroup per two rows, lists per tile (%s)\n", g_split_why);
     g_upload_blocks = os::env("PS2_GPU_UPLOAD_BLOCKS") != "0" && (shader_text.empty() || shader_text.find("PS2_GPU_UPLOAD_BLOCKS") != std::string::npos);
     if (g_upload_blocks) std::fprintf(stderr, "[gpu] uploads in 8 x 8 squares (PS2_GPU_UPLOAD_BLOCKS=0 turns it off)\n");
+    g_upload_words = g_upload_blocks && g_word_tables && os::env("PS2_GPU_UPLOAD_WORDS") != "0" && (shader_text.empty() || shader_text.find("PS2_GPU_UPLOAD_WORDS") != std::string::npos);
+    if (g_upload_words) std::fprintf(stderr, "[gpu] 16-, 8- and 4-bit uploads a word per thread (PS2_GPU_UPLOAD_WORDS=0 turns it off)\n");
+    g_upload_join = os::env("PS2_GPU_UPLOAD_JOIN") != "0";
     if (g_strips && !has_strips) {  // a shader from a file that cannot read lists per strip: back to lists per tile (no list is built yet)
         std::fprintf(stderr, "[gpu] the shader has no STRIPS, so the tile lists are kept per tile\n");
         g_strips = false;

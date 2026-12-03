@@ -15,7 +15,7 @@ struct Params {
 // on Android): as it is, every access atomic, for the commands whose threads write parts of the same word (16-, 8- and 4-bit pixels: a word holds
 // pixels of two tiles or of neighbouring threads), and with the four lines marked "atomic" swapped for plain reads and writes, for every command
 // that only reads graphics memory and for the draws, uploads and copies whose threads each write whole words of their own (32- and 24-bit
-// pixels). Atomic accesses are slow on the Adreno 740 of the
+// pixels, and the 16-, 8- and 4-bit uploads that take a word per thread, upload_words). Atomic accesses are slow on the Adreno 740 of the
 // AYN Thor: with every access plain the draw program took 3.4 s instead of 4.2 s of the chip's time over 800 frames of Final Fantasy X, and the
 // texture decodes less than half.
 
@@ -124,6 +124,8 @@ const T_OFFZ16: u32 = 12288u;
 const T_OFFZ16S: u32 = 16384u;
 const T_OFF8: u32 = 20480u;
 const T_OFF4: u32 = 28672u;
+// Which pixel each place of a 16-, 8- and 4-bit block holds (gpu.cpp word_tables, after the tables above; upload_words below)
+const T_INV: u32 = 45056u;
 
 const CLUT_ENTRIES: u32 = 512u;
 
@@ -307,12 +309,74 @@ fn cache_bits_at(offset: u32, bit: u32, count: u32) -> u32 {
 }
 
 
+// The 16-, 8- and 4-bit pixels of an upload in squares, one word of graphics memory per thread (gpu.cpp emit_pre, PS2_GPU_UPLOAD_WORDS): the workgroup
+// takes one block of the record's rectangle (64 words: 16 x 8, 16 x 16 or 32 x 16 pixels), and each thread gathers the 2, 4 or 8 pixels of its word that
+// the record holds, through the table of which pixel of a block each place holds (T_INV), and writes them at once: a whole word with one store, the part
+// of a word at the record's edge with one XOR. One thread per pixel took a read and an XOR for every pixel, all of them atomic, as the threads of a word's
+// pixels change it side by side. Word 15 of the record: the table's offset, the block's width and height as shifts, the bits of a pixel. Each pixel gets
+// the value one thread per pixel gives it, the depth's finer samples of a scaled picture included (see upload).
+fn upload_words(r: u32, col: u32, row: u32, lid: u32) {
+    let f = data[r + 15u];
+    let bits = f >> 24u;
+    let per_word = 32u / bits;
+    let pmask = (1u << bits) - 1u;
+    let bx = (data[r + 12u] + col) << ((f >> 16u) & 15u);
+    let by = (data[r + 13u] + row) << ((f >> 20u) & 15u);
+    let rrw = data[r + 5u];
+    let psm = data[r + 2u];
+    let n = SCALE * SCALE;
+    // the block's 64 words lie in a row (256 bytes); a block's words are the same whichever of its pixels finds them
+    let w = (locate(psm, data[r], data[r + 1u], bx & 0x7FFu, by & 0x7FFu).word & ~63u) + lid;
+    let keep_depth = SCALE > 1u && (psm == 0x32u || psm == 0x3Au);
+    var first = 0u;
+    if (keep_depth) {
+        first = vram_load(w * n);
+    }
+    var value = 0u;
+    var mask = 0u;
+    for (var j = 0u; j < per_word; j = j + 1u) {
+        let p = tables[T_INV + (f & 0xFFFFu) + lid * per_word + j];
+        let dx = bx + (p & 0xFFu) - data[r + 3u];
+        let dy = by + (p >> 8u) - data[r + 4u];
+        let k = dy * rrw + dx - data[r + 6u];
+        if (dx >= rrw || dy > 0x7FFu || k >= data[r + 7u]) {
+            continue;
+        }
+        var v = 0u;
+        if ((data[r + 10u] & 0x80000000u) != 0u) {
+            v = cache_bits_at(data[r + 8u], data[r + 9u] + k * bits, bits);
+        } else {
+            v = bits_at(data[r + 8u], data[r + 9u] + k * bits, bits);
+        }
+        let s = j * bits;
+        if (keep_depth && ((first >> s) & pmask) == v) {
+            continue;
+        }
+        value = value | (v << s);
+        mask = mask | (pmask << s);
+    }
+    if (mask == 0u) {
+        return;
+    }
+    for (var i = w * n; i < w * n + n; i = i + 1u) {
+        if (mask == 0xFFFFFFFFu) {
+            vram_store(i, value);
+        } else {
+            let flip = (vram_load(i) ^ value) & mask;
+            if (flip != 0u) {
+                vram_xor(i, flip);
+            }
+        }
+    }
+}
+
 // One upload command: records of 12 words (prm(0) where, prm(1) how many), one thread per pixel in the order the pixels arrive. With prm(3) = 1
 // (gpu.cpp emit_pre, PS2_GPU_UPLOAD_BLOCKS) the records have 16 words and each workgroup takes an 8 x 8 square of a record's rectangle instead:
 // word 11 is the record's first square, 12 and 13 the column and row of its top-left square, 14 the squares per row. The same pixel gets the same
 // value through the same write as before; only which thread does it changes. The squares make the threads that run side by side write
 // neighbouring places of graphics memory (a 32-bit texture's 8 x 8 block is 256 bytes in a row), and the search for the record and the
-// division of a pixel's number by the row width are done once per square instead of once per pixel.
+// division of a pixel's number by the row width are done once per square instead of once per pixel. A record whose word 15 is not 0 is taken a block
+// at a time instead, one word per thread (upload_words).
 @compute @workgroup_size(64)
 fn upload(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lid: u32) {
     let records = prm(0u);
@@ -339,6 +403,10 @@ fn upload(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(workgroup_id) 
         let b = g - data[r + 11u];
         let across = data[r + 14u];
         let row = b / across;
+        if (data[r + 15u] != 0u) {
+            upload_words(r, b - row * across, row, lid);
+            return;
+        }
         let ux = (data[r + 12u] + b - row * across) * 8u + (lid & 7u);
         let uy = (data[r + 13u] + row) * 8u + (lid >> 3u);
         let rrw = data[r + 5u];
