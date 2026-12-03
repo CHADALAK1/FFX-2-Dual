@@ -6,6 +6,7 @@ import android.graphics.BlendMode;
 import android.graphics.BitmapShader;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.DashPathEffect;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
@@ -115,6 +116,79 @@ final class SphereGridView extends View {
     private final long[] walkStart = new long[7];
     private final int[] walkStepMs = new int[7], walkLastStep = new int[7];
     private int follow = -1;  // the character the camera keeps in the middle while they walk
+    // the way "Move here" would take to the tapped node, shown before it is chosen: dashes flowing along the links
+    private int[] previewWay;
+    private int previewWho = -1;
+
+    /** Show the way character k would walk (null: none). */
+    void preview(int k, int[] way) {
+        previewWho = way == null || way.length < 2 || k < 0 || k > 6 ? -1 : k;
+        previewWay = previewWho < 0 ? null : way.clone();
+        invalidate();
+    }
+
+    /** The link between nodes u and v (either way round), or -1. */
+    private int linkBetween(int u, int v) {
+        for (int i = 0; i < linkA.length; ++i)
+            if ((linkA[i] == u && linkB[i] == v) || (linkA[i] == v && linkB[i] == u)) return i;
+        return -1;
+    }
+
+    /** Adds the link from u to v to p, in screen space and in that direction, cut back by `rim` at both ends. */
+    private void addWay(Path p, int u, int v, float rim) {
+        int i = linkBetween(u, v), arc = i < 0 ? -1 : linkArc[i];
+        float x1 = sx(nodeX[u]), y1 = sy(nodeY[u]), x2 = sx(nodeX[v]), y2 = sy(nodeY[v]);
+        if (arc < 0 || arc >= count) {
+            float dx = x2 - x1, dy = y2 - y1, len = (float) Math.hypot(dx, dy);
+            if (len <= 2 * rim) return;
+            float ux = dx / len * rim, uy = dy / len * rim;
+            p.moveTo(x1 + ux, y1 + uy);
+            p.lineTo(x2 - ux, y2 - uy);
+            return;
+        }
+        float ox = sx(nodeX[arc]), oy = sy(nodeY[arc]);
+        double a1 = Math.atan2(y1 - oy, x1 - ox), a2 = Math.atan2(y2 - oy, x2 - ox), sweep = a2 - a1;
+        while (sweep > Math.PI) sweep -= 2 * Math.PI;
+        while (sweep < -Math.PI) sweep += 2 * Math.PI;
+        float rad = (float) Math.hypot(x1 - ox, y1 - oy);
+        if (rad < 1) return;
+        double cut = rim / rad * Math.signum(sweep);
+        if (Math.abs(sweep) <= 2 * Math.abs(cut)) return;
+        oval.set(ox - rad, oy - rad, ox + rad, oy + rad);
+        p.arcTo(oval, (float) Math.toDegrees(a1 + cut), (float) Math.toDegrees(sweep - 2 * cut), true);
+    }
+
+    /** The previewed way: a dark bed, then dashes in the character's colour flowing towards the end, and a ring on each node passed. */
+    private void drawPreview(Canvas c, long now) {
+        final int col = CHARACTER_COLOURS[previewWho], cr = Color.red(col), cg = Color.green(col), cb = Color.blue(col);
+        final float r = GridArt.ICON_RADIUS * scale;
+        path.reset();
+        for (int s = 1; s < previewWay.length; ++s) addWay(path, previewWay[s - 1], previewWay[s], r * 0.8f);
+        final float dash = Math.max(9f, 13f * scale), gap = Math.max(6f, 9f * scale), period = dash + gap;
+        final float phase = period - (now * 0.06f * Math.max(1f, scale)) % period;  // the pattern moves forward along each link
+        line.setPathEffect(null);
+        line.setColor(Color.argb(150, 0, 0, 0));
+        line.setStrokeWidth(Math.max(6f, 7.5f * scale));
+        c.drawPath(path, line);
+        line.setPathEffect(new DashPathEffect(new float[]{dash, gap}, phase));
+        line.setColor(Color.argb(245, cr, cg, cb));
+        line.setStrokeWidth(Math.max(3.5f, 4.4f * scale));
+        c.drawPath(path, line);
+        line.setColor(Color.argb(225, 255, 255, 255));
+        line.setStrokeWidth(Math.max(1.2f, 1.5f * scale));
+        c.drawPath(path, line);
+        line.setPathEffect(null);
+        // the nodes on the way, one after another lighting up a little as the dashes pass
+        final float beat = (now % 1200) / 1200f;
+        for (int s = 1; s < previewWay.length - 1; ++s) {
+            int n = previewWay[s];
+            float x = sx(nodeX[n]), y = sy(nodeY[n]);
+            float wave = (float) Math.max(0, Math.cos((beat - s / (float) previewWay.length) * 2 * Math.PI));
+            line.setColor(Color.argb((int) (120 + 110 * wave), cr, cg, cb));
+            line.setStrokeWidth(Math.max(2f, 2.4f * scale));
+            c.drawCircle(x, y, r * (0.86f + 0.08f * wave), line);
+        }
+    }
 
     /** How long one step from node to node takes on the map, for a walk of `steps` (the whole walk at most about 2.4 s). */
     static int stepMs(int steps) {
@@ -132,12 +206,7 @@ final class SphereGridView extends View {
         pts.add(new float[]{nodeX[way[0]], nodeY[way[0]]});
         for (int s = 1; s < way.length; ++s) {
             part[s - 1] = pts.size() - 1;
-            int u = way[s - 1], v = way[s], arc = -1;
-            for (int i = 0; i < linkA.length; ++i)
-                if ((linkA[i] == u && linkB[i] == v) || (linkA[i] == v && linkB[i] == u)) {
-                    arc = linkArc[i];
-                    break;
-                }
+            int u = way[s - 1], v = way[s], link = linkBetween(u, v), arc = link < 0 ? -1 : linkArc[link];
             if (arc < 0 || arc >= count) {
                 pts.add(new float[]{nodeX[v], nodeY[v]});
                 continue;
@@ -169,6 +238,7 @@ final class SphereGridView extends View {
         moveFrom[k] = -1;
         follow = k;
         panStart = -1;
+        preview(-1, null);
         invalidate();
     }
 
@@ -639,6 +709,10 @@ final class SphereGridView extends View {
             line.setStrokeWidth(pass == 0 ? Math.max(5f, 8f * scale) : Math.max(1.5f, 2.2f * scale));
             for (int i = 0; i < linkA.length && i < travelled.length; ++i)
                 if ((travelled[i] & whoBit) != 0) drawLinkBetweenRims(c, i, GridArt.ICON_RADIUS * scale * 0.8f);
+        }
+        if (previewWay != null && walkNodes[previewWho] == null) {
+            drawPreview(c, now);
+            animating = true;
         }
 
         // nodes: the game's icon when copied, else a steel disc with the node's symbol; activated ones glow

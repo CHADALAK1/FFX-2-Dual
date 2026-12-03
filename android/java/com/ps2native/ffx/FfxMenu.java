@@ -933,6 +933,7 @@ final class FfxMenu extends FrameLayout {
         sphereMove.setVisibility(View.GONE);
         sphereOther.setVisibility(View.GONE);
         showSphereChoices(false);
+        sphereGrid.preview(-1, null);
         sphereCopy.setVisibility(node < 0 && !busy && sphereGrid.hasLayout() && !art.backgroundFixed() ? View.VISIBLE : View.GONE);
         if (node < 0 || busy || !sphereGrid.hasLayout() || !joined(statusChar)) return;
         if (!specialsFor(node).isEmpty()) sphereOther.setVisibility(View.VISIBLE);
@@ -947,10 +948,11 @@ final class FfxMenu extends FrameLayout {
             }
         }
         if (node != at && !SphereActions.isLock(t)) {
-            int[] cost = new int[1];
-            if (SphereActions.cheapestPath(sphereGrid, who, at, node, cost) != null) {
+            int[] cost = new int[1], way = SphereActions.cheapestPath(sphereGrid, who, at, node, cost);
+            if (way != null) {
                 sphereMove.setText("Move here (" + cost[0] + " S.LV)");
                 sphereMove.setVisibility(View.VISIBLE);
+                sphereGrid.preview(who, way);  // the way there, before it is chosen
             }
         }
     }
@@ -967,6 +969,7 @@ final class FfxMenu extends FrameLayout {
         sphereActivate.setVisibility(View.GONE);
         sphereMove.setVisibility(View.GONE);
         sphereOther.setVisibility(View.GONE);
+        if (activate) sphereGrid.preview(-1, null);
         final int[] stepsOut = new int[1];
         final int[][] wayOut = new int[1][];
         if (!activate) {
