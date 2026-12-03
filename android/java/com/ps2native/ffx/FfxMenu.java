@@ -68,6 +68,13 @@ final class FfxMenu extends FrameLayout {
     // learned abilities: a bitfield at +0x36 of the character block; ability n (entry n of the game's command table, Delay Attack
     // first) is bit n + 6, the first six bits being the commands before it (checked in the game's own Ability screen)
     static final int LEARNED = 0x36, LEARNED_FIRST_BIT = 6, LEARNED_BITS = 78;
+    // Casting outside battle, as the game's Ability screen does it (found by watching Yuna cast Cure on Tidus): an ability's command
+    // id is 0x3000 + its learned bit. 0x24AF80(id) selects it (the ability version of the Item screen's 0x24AD98): the party members
+    // it can help now as bits of the menu's party order at 0x67FB28, one target (1) or everyone (0) at 0x67FB2C, the kind at
+    // 0x67FB2D. 0x1BB478(id, 0) is its 96-byte command record, MP cost at +37. The screen then sets the caster's MP with
+    // 0x23FCD0(caster, MP) (0x23FCB0(caster) reads it) and applies it with 0x24A9A8(target, caster) for kinds 0 and 2.
+    static final int ABILITY_FIRST_ID = 0x3000, ABILITY_SELECT = 0x0024AF80, COMMAND_RECORD = 0x001BB478, COMMAND_MP_COST = 37,
+            GET_MP = 0x0023FCB0, SET_MP = 0x0023FCD0, ABILITY_APPLY = 0x0024A9A8;
     // battle (found from RAM dumps during a battle on the S.S. Winno): a block of the game's globals that is all zeros outside battle;
     // +0xD1 is 4 while a command menu waits for input (0 during actions), +0xD8 whose turn it is, +0xDE the command cursor, +0xF0 a
     // pointer to the active character's command list (command ids, 0x00FF after the last; names: command table entry id - 0x3000)
@@ -121,6 +128,9 @@ final class FfxMenu extends FrameLayout {
     private int itemSelected = -1;
     private LinearLayout useBar;
     private volatile boolean busy;  // an item is being used through the game's menu
+    private int castPick = -1;  // the Ability page: the ability picked to cast (its learned index), or -1
+    private LinearLayout castBar;
+    private String[] commandDescs;
     private int equipPick = -1;  // the Equip page: -1 weapon and armor, 0 or 1 choosing a weapon or armor from the character's own
     private boolean opened;         // the game's menu opened for it
     private boolean helpShowsItem;  // the help line shows the picked item's description (not a message)
@@ -315,6 +325,12 @@ final class FfxMenu extends FrameLayout {
         LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         alp.setMargins(0, 10, 0, 0);
         abilityPage.addView(abilityScroll, alp);
+        castBar = new LinearLayout(context);
+        castBar.setOrientation(LinearLayout.HORIZONTAL);
+        castBar.setGravity(Gravity.CENTER_VERTICAL);
+        castBar.setPadding(0, 10, 0, 0);
+        castBar.setVisibility(View.GONE);
+        abilityPage.addView(castBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 96));
         body.addView(abilityPage);
 
         // the Sphere Grid: a tab per party member (whose activations are lit), the map, and the game's own grid for using spheres
@@ -796,14 +812,19 @@ final class FfxMenu extends FrameLayout {
 
     /** Reads a table of zero-ended strings from the game's memory and keeps every `every`-th one, starting with the first. */
     private static String[] strings(int at, int bytes, int count, int every) {
+        return strings(at, bytes, count, every, 0);
+    }
+
+    /** Every `every`th string from `at`, starting with string number `phase`. */
+    private static String[] strings(int at, int bytes, int count, int every, int phase) {
         byte[] t = read(at, bytes);
         String[] out = new String[count];
         int i = 0;
-        for (int n = 0; n < count * every; ++n) {
+        for (int n = 0; n < count * every + phase; ++n) {
             int j = i;
             while (j < t.length && t[j] != 0) ++j;
             if (j >= t.length) break;  // past what was read: the rest stays null
-            if (n % every == 0) out[n / every] = text(t, i, j);
+            if (n >= phase && (n - phase) % every == 0) out[(n - phase) / every] = text(t, i, j);
             i = j + 1;
         }
         return out;
@@ -837,7 +858,10 @@ final class FfxMenu extends FrameLayout {
         }
         if (commandNames == null) {
             int at = DualActivity.nativeFind(join(encode("Delay Attack"), dash, encode("Delays action")), 0x100000, 0x2000000);
-            if (at >= 0) commandNames = strings(at, 16000, LEARNED_BITS, 4);
+            if (at >= 0) {
+                commandNames = strings(at, 16000, LEARNED_BITS, 4);
+                commandDescs = strings(at, 16000, LEARNED_BITS, 4, 2);
+            }
         }
     }
 
@@ -1321,7 +1345,7 @@ final class FfxMenu extends FrameLayout {
         int o = statusChar * CHAR_SIZE;
         StringBuilder bits = new StringBuilder();
         for (int i = 0; i < 11; ++i) bits.append(chars[o + LEARNED + i] & 0xFF).append(',');
-        String key = statusChar + ":" + bits + (commandNames != null);
+        String key = statusChar + ":" + bits + (commandNames != null) + ":" + castPick;
         if (key.equals(lastAbility)) return;
         lastAbility = key;
         abilityBody.removeAllViews();
@@ -1330,9 +1354,9 @@ final class FfxMenu extends FrameLayout {
             return;
         }
         for (int g = 0; g < ABILITY_GROUPS.length; ++g) {
-            List<String> learned = new ArrayList<>();
+            List<Integer> learned = new ArrayList<>();
             for (int n = ABILITY_GROUP_START[g]; n < ABILITY_GROUP_START[g + 1]; ++n)
-                if (learnedBit(chars, o, n + LEARNED_FIRST_BIT) && commandNames[n] != null) learned.add(commandNames[n]);
+                if (learnedBit(chars, o, n + LEARNED_FIRST_BIT) && commandNames[n] != null) learned.add(n);
             TextView head = text(ABILITY_GROUPS[g] + "  (" + learned.size() + ")", 16, GOLD, true);
             head.setPadding(8, g == 0 ? 0 : 14, 0, 6);
             abilityBody.addView(head);
@@ -1340,12 +1364,16 @@ final class FfxMenu extends FrameLayout {
                 LinearLayout r = new LinearLayout(getContext());
                 r.setOrientation(LinearLayout.HORIZONTAL);
                 for (int c = 0; c < 3; ++c) {
-                    TextView cell = text(i + c < learned.size() ? learned.get(i + c) : "", 17, TEXT, false);
+                    final int n = i + c < learned.size() ? learned.get(i + c) : -1;
+                    TextView cell = text(n >= 0 ? commandNames[n] : "", 17, n >= 0 && n == castPick ? GOLD : TEXT, n == castPick);
                     cell.setSingleLine(true);
                     cell.setEllipsize(TextUtils.TruncateAt.END);
                     cell.setGravity(Gravity.CENTER_VERTICAL);
                     cell.setPadding(16, 0, 8, 0);
-                    if (i + c < learned.size()) cell.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 10));
+                    if (n >= 0) {
+                        cell.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, n == castPick ? GOLD : RIM, 10));
+                        cell.setOnClickListener(tick(v -> pickAbility(n, false)));
+                    }
                     LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 56, 1f);
                     lp.setMargins(4, 3, 4, 3);
                     r.addView(cell, lp);
@@ -1574,6 +1602,8 @@ final class FfxMenu extends FrameLayout {
         battleKey = "";
         lastEquip = lastAbility = "";
         if (which != CMD_EQUIP) equipPick = -1;
+        castPick = -1;
+        if (castBar != null) castBar.setVisibility(View.GONE);
         help.setText(which == CMD_ITEM ? "Tap an item, then who to use it on." : which == CMD_STATUS || which == CMD_EQUIP || which == CMD_ABILITY ? "Tap a name to see that character."
                 : which == PAGE_BATTLE ? "Tap a command. The pad moves through lists and targets on the main screen."
                 : which == PAGE_SPHERE ? "Drag to move, pinch or double tap to zoom, tap a node to see it." : "Select a command.");
@@ -1672,6 +1702,8 @@ final class FfxMenu extends FrameLayout {
                     nodePicked(sphereGrid.picked());
                 }
                 lastEquip = lastAbility = "";
+                castPick = -1;
+                castBar.setVisibility(View.GONE);
                 refresh();
             });
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
@@ -1700,6 +1732,124 @@ final class FfxMenu extends FrameLayout {
                 });
             } catch (InterruptedException ignored) {
             }
+        });
+    }
+
+    /**
+     * An ability tapped on the Ability page: the game selects it for the character shown (who it can help now, one or everyone) and
+     * the bar under the list offers them. Nobody to help (a battle-only ability, everyone well): the buzzer and why.
+     */
+    private void pickAbility(final int n, final boolean quiet) {
+        if (busy) return;
+        final int caster = statusChar, id = ABILITY_FIRST_ID + n + LEARNED_FIRST_BIT;
+        castPick = n;
+        lastAbility = "";
+        refresh();
+        final String name = commandNames[n], desc = commandDescs != null && n < commandDescs.length && commandDescs[n] != null ? commandDescs[n] : "";
+        if (inBattle || DualActivity.peek1(MENU_OPEN, 1) != 0) {
+            castBar.setVisibility(View.GONE);
+            if (!quiet) help.setText(name + (desc.isEmpty() ? "" : ": " + desc));
+            return;
+        }
+        busy = true;
+        host.presses().execute(() -> {
+            final List<Integer> targets = new ArrayList<>();
+            boolean party = false;
+            int cost = -1;
+            try {
+                if (SphereActions.guestCall(MENU_PARTY_SETUP, 0, 0) >= 0 && SphereActions.guestCall(ABILITY_SELECT, id, 0) >= 0) {
+                    final int mask = DualActivity.peek1(ITEM_TARGETS, 2);
+                    party = DualActivity.peek1(ITEM_MODE, 1) == 0 && mask != 0;
+                    final long members = SphereActions.guestCall(PARTY_COUNT, 0, 0);
+                    for (int i = 0; i < members && i < 8; ++i)
+                        if ((mask & (1 << i)) != 0) targets.add((int) SphereActions.guestCall(PARTY_MEMBER, i, 0));
+                    final long record = SphereActions.guestCall(COMMAND_RECORD, id, 0);
+                    if (record > 0) cost = DualActivity.peek1((int) record + COMMAND_MP_COST, 1);
+                }
+            } catch (InterruptedException e) {
+                targets.clear();
+            }
+            final boolean everyone = party;
+            final int mp = cost;
+            post(() -> {
+                busy = false;
+                if (castPick != n || statusChar != caster) return;
+                String head = name + (mp > 0 ? " (" + mp + " MP)" : "");
+                castBar.removeAllViews();
+                if (targets.isEmpty()) {
+                    castBar.setVisibility(View.GONE);
+                    if (quiet) return;
+                    gameSound(SOUND_ERROR);
+                    help.setText(head + ": nobody it can help here right now." + (desc.isEmpty() ? "" : "  " + desc));
+                    return;
+                }
+                if (!quiet) help.setText(head + (desc.isEmpty() ? "" : ": " + desc));
+                TextView label = text("Cast on", 17, DIM, false);
+                label.setPadding(6, 0, 18, 0);
+                castBar.addView(label);
+                List<Integer> buttons = everyone ? java.util.Collections.singletonList(targets.get(0)) : targets;
+                for (final int who : buttons) {
+                    TextView b = text(everyone ? "The whole party" : who >= 0 && who < NAMES.length ? NAMES[who] : "?", 18, TEXT, true);
+                    b.setGravity(Gravity.CENTER);
+                    b.setBackground(panel(CMD_TOP, CMD_BOTTOM, GOLD, 12));
+                    b.setOnClickListener(v -> castAbility(caster, n, who, everyone));
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                    lp.setMargins(4, 0, 4, 0);
+                    castBar.addView(b, lp);
+                }
+                castBar.setVisibility(View.VISIBLE);
+            });
+        });
+    }
+
+    /** Casts ability n of `caster` on `who` (or everyone) with the game's own steps, between frames; the game keeps running. */
+    private void castAbility(final int caster, final int n, final int who, final boolean everyone) {
+        if (busy) return;
+        if (inBattle || DualActivity.peek1(MENU_OPEN, 1) != 0) {
+            gameSound(SOUND_ERROR);
+            help.setText(inBattle ? "Abilities are cast from the battle menu during a battle." : "Close the game's menu first.");
+            return;
+        }
+        busy = true;
+        final int id = ABILITY_FIRST_ID + n + LEARNED_FIRST_BIT;
+        final String name = commandNames[n], caught = NAMES[caster], on = everyone ? "the whole party" : NAMES[who];
+        help.setText(caught + " casts " + name + "...");
+        host.presses().execute(() -> {
+            String result;
+            boolean ok = false;
+            try {
+                // select it again (things may have changed since it was picked), then the Ability screen's steps
+                SphereActions.guestCall(MENU_PARTY_SETUP, 0, 0);
+                SphereActions.guestCall(ABILITY_SELECT, id, 0);
+                final int mask = DualActivity.peek1(ITEM_TARGETS, 2), kind = DualActivity.peek1(ITEM_TARGET_TYPE, 1);
+                final long members = SphereActions.guestCall(PARTY_COUNT, 0, 0);
+                int index = -1;
+                for (int i = 0; i < members && i < 8 && index < 0; ++i) if (SphereActions.guestCall(PARTY_MEMBER, i, 0) == who) index = i;
+                final long record = SphereActions.guestCall(COMMAND_RECORD, id, 0);
+                final int cost = record > 0 ? DualActivity.peek1((int) record + COMMAND_MP_COST, 1) : -1;
+                final long mp = SphereActions.guestCall(GET_MP, caster, 0);
+                if (mask == 0 || (!everyone && (index < 0 || (mask & (1 << index)) == 0))) result = name + " can't help " + on + " now.";
+                else if (cost < 0 || mp < 0) result = "The game did not answer; try again.";
+                else if (mp < cost) result = caught + " doesn't have enough MP (" + cost + " needed, " + mp + " left).";
+                else if (kind != 0 && kind != 2) result = name + " is cast from the game's own Ability menu.";
+                else {
+                    SphereActions.guestCall(SET_MP, caster, (int) (mp - cost));
+                    SphereActions.guestCall(ABILITY_APPLY, who, caster);
+                    ok = true;
+                    result = caught + " cast " + name + " on " + on + ".";
+                }
+            } catch (InterruptedException e) {
+                result = "";
+            }
+            final String text = result;
+            final boolean done = ok;
+            post(() -> {
+                busy = false;
+                gameSound(done ? SOUND_ITEM : SOUND_ERROR);
+                refresh();
+                if (castPick == n) pickAbility(n, true);  // who it can still help
+                help.setText(text);
+            });
         });
     }
 
