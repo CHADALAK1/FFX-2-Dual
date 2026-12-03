@@ -72,8 +72,10 @@ extern "C" int SDL_main(int, char **) {
         std::fclose(env);
     }
 
+    // misses.txt: each address the build has no code for (it runs in the interpreter here), one a line in entries.txt's format, so the
+    // next build can translate it (add the lines to games/<name>/entries.txt).
     std::vector<std::string> args = {
-        "ps2run", "--disc", disc, "--fullscreen", "--game-dir", files, "--memcard", files + "/game.ps2",
+        "ps2run", "--disc", disc, "--fullscreen", "--game-dir", files, "--memcard", files + "/game.ps2", "--misses", files + "/misses.txt",
     };
     std::vector<char *> argv;
     for (std::string &a : args) argv.push_back(a.data());

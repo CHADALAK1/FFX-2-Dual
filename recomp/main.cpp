@@ -274,8 +274,11 @@ int main(int argc, char **argv) {
             if (const auto it = entries.modules.find(o.name); it != entries.modules.end())
                 for (const std::uint32_t entry : it->second) window_tokens[o.base].insert(entry);
         }
+        // The text range of an image is all of it, at its real address (as generate_live does): with {0, size} the search for function
+        // starts stopped at the last place the entries reached, and found nothing in an image no entry point reached (FFX's battle
+        // modules at 0x01B00000, which the program calls only through pointers).
         for (const Snr2Module &o : overlays) {
-            Image candidate = Image::raw(o.base, o.bytes, {0, o.size});
+            Image candidate = Image::raw(o.base, o.bytes, {o.base, o.base + o.size});
             std::vector<std::uint32_t> seeds = window_seeds[o.base];
             for (const std::uint32_t entry : window_tokens[o.base]) seeds.push_back(o.base + entry);
             const Program signature_program = analyse(candidate, seeds, {});
@@ -299,7 +302,7 @@ int main(int argc, char **argv) {
         }
         for (const Snr2Module &o : overlays) {
             if (!representatives.count(o.name)) continue;
-            images.push_back(Image::raw(o.base, o.bytes, {0, o.size}));
+            images.push_back(Image::raw(o.base, o.bytes, {o.base, o.base + o.size}));
             std::vector<std::uint32_t> seeds = window_seeds[o.base];
             // Entry tokens name module positions, and unlike a relocatable
             // module this image occupies a real address.
