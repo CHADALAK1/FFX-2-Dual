@@ -99,7 +99,11 @@ final class SphereActions {
 
     /** Runs a game routine at the next frame and waits for it: its v0, or -1 when it did not run in time. */
     static long guestCall(int address, int a0, int a1) throws InterruptedException {
-        final int id = DualActivity.nativeGuestCall(address, a0, a1, 0, 0);
+        return guestCall(address, a0, a1, 0);
+    }
+
+    static long guestCall(int address, int a0, int a1, int a2) throws InterruptedException {
+        final int id = DualActivity.nativeGuestCall(address, a0, a1, a2, 0);
         for (int t = 0; t < 100; ++t) {
             long r = DualActivity.nativeGuestResult(id);
             if (r >= 0) return r;

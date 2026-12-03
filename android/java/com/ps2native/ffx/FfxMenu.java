@@ -61,6 +61,10 @@ final class FfxMenu extends FrameLayout {
     // gear: 22-byte entries from GEAR_BASE (+0 name id, +2 exists, +4 owner, +5 0 weapon / 1 armor, +11 slots, +14 four ability ids,
     // 0x00FF for an empty slot); a character's weapon and armor are entry numbers at +0x25 and +0x26 of the character block (0xFF: none)
     static final int GEAR_BASE = 0x31A77C, GEAR_SIZE = 22, WEAPON = 0x25, ARMOR = 0x26;
+    // +6 of an entry is who has it on (0xFF: nobody); the list is 200 entries, up to the character blocks at 0x31B8AC.
+    // Changing gear, as the game's Equip screen does it: 0x1BF0A0(character, 0 weapon / 1 armor, entry) frees the old piece and
+    // puts the new one on, then 0x2253E8(character) recalculates them (0x1BD9C8) and keeps HP and MP within the new maximum.
+    static final int GEAR_ENTRIES = 200, GEAR_WORN_BY = 6, EQUIP = 0x001BF0A0, EQUIP_RECALC = 0x002253E8;
     // learned abilities: a bitfield at +0x36 of the character block; ability n (entry n of the game's command table, Delay Attack
     // first) is bit n + 6, the first six bits being the commands before it (checked in the game's own Ability screen)
     static final int LEARNED = 0x36, LEARNED_FIRST_BIT = 6, LEARNED_BITS = 78;
@@ -117,6 +121,7 @@ final class FfxMenu extends FrameLayout {
     private int itemSelected = -1;
     private LinearLayout useBar;
     private volatile boolean busy;  // an item is being used through the game's menu
+    private int equipPick = -1;  // the Equip page: -1 weapon and armor, 0 or 1 choosing a weapon or armor from the character's own
     private boolean opened;         // the game's menu opened for it
     private boolean helpShowsItem;  // the help line shows the picked item's description (not a message)
     private final TextView[] statValues = new TextView[STAT_NAMES.length + 4];
@@ -1137,13 +1142,22 @@ final class FfxMenu extends FrameLayout {
         return autoAbilityNames != null && k < autoAbilityNames.length && autoAbilityNames[k] != null ? autoAbilityNames[k] : String.format("#%04X", id);
     }
 
-    /** One piece of gear on the equip page: its kind, its name, and a cell per slot (an ability or empty). */
-    private void addGear(String kind, int entry) {
+    /** One piece of gear on the equip page: its kind, its name, and a cell per slot (an ability or empty). Tap it to change it. */
+    private void addGear(String kind, final int which, int entry) {
         LinearLayout box = new LinearLayout(getContext());
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(26, 14, 26, 16);
         box.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 14));
-        box.addView(text(kind, 14, GOLD, true));
+        box.setOnClickListener(tick(v -> {
+            equipPick = which;
+            lastEquip = "";
+            refresh();
+        }));
+        LinearLayout head = new LinearLayout(getContext());
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.addView(text(kind, 14, GOLD, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        head.addView(text("Tap to change", 14, DIM, false));
+        box.addView(head);
         if (entry == 0xFF) {
             box.addView(text("Nothing equipped", 21, DIM, false));
         } else {
@@ -1183,12 +1197,119 @@ final class FfxMenu extends FrameLayout {
         int weapon = chars[o + WEAPON] & 0xFF, armor = chars[o + ARMOR] & 0xFF;
         byte[] w = weapon == 0xFF ? new byte[0] : read(GEAR_BASE + weapon * GEAR_SIZE, GEAR_SIZE);
         byte[] a = armor == 0xFF ? new byte[0] : read(GEAR_BASE + armor * GEAR_SIZE, GEAR_SIZE);
+        if (equipPick >= 0) {
+            refreshGearChoices(chars, equipPick);
+            return;
+        }
         String key = statusChar + ":" + weapon + ":" + armor + ":" + java.util.Arrays.toString(w) + java.util.Arrays.toString(a) + (gearNames != null) + (autoAbilityNames != null);
         if (key.equals(lastEquip)) return;  // rebuilt only when something changed
         lastEquip = key;
         equipBody.removeAllViews();
-        addGear("Weapon", weapon);
-        addGear("Armor", armor);
+        addGear("Weapon", 0, weapon);
+        addGear("Armor", 1, armor);
+    }
+
+    /** What a piece of gear carries, in one line: its abilities and empty slots. */
+    private String gearSummary(byte[] all, int e) {
+        StringBuilder s = new StringBuilder();
+        int slots = Math.min(4, all[e + 11] & 0xFF), empty = 0;
+        for (int k = 0; k < slots; ++k) {
+            int id = u16(all, e + 14 + k * 2);
+            if (id == 0xFF || id == 0xFFFF) ++empty;
+            else s.append(s.length() == 0 ? "" : ", ").append(autoAbility(id));
+        }
+        if (empty > 0) s.append(s.length() == 0 ? "" : "  +  ").append(empty).append(empty == 1 ? " empty slot" : " empty slots");
+        return s.length() == 0 ? "No slots" : s.toString();
+    }
+
+    /** The Equip page while choosing: the character's own weapons (or armor), the one they have on marked; tap one to put it on. */
+    private void refreshGearChoices(byte[] chars, final int which) {
+        final int who = statusChar, current = chars[who * CHAR_SIZE + (which == 0 ? WEAPON : ARMOR)] & 0xFF;
+        final byte[] all = read(GEAR_BASE, GEAR_SIZE * GEAR_ENTRIES);
+        String key = "pick:" + who + ":" + which + ":" + current + ":" + java.util.Arrays.hashCode(all) + (gearNames != null) + (autoAbilityNames != null);
+        if (key.equals(lastEquip)) return;
+        lastEquip = key;
+        equipBody.removeAllViews();
+        LinearLayout head = new LinearLayout(getContext());
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView back = text("Back", 18, TEXT, true);
+        back.setGravity(Gravity.CENTER);
+        back.setBackground(panel(CMD_TOP, CMD_BOTTOM, RIM, 12));
+        back.setOnClickListener(cancel(v -> {
+            equipPick = -1;
+            lastEquip = "";
+            refresh();
+        }));
+        head.addView(back, new LinearLayout.LayoutParams(150, 64));
+        TextView title = text((which == 0 ? "Weapon" : "Armor") + " for " + NAMES[who], 21, GOLD, true);
+        title.setPadding(20, 0, 0, 0);
+        head.addView(title);
+        equipBody.addView(head, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        ScrollView scroll = new ScrollView(getContext());
+        LinearLayout list = new LinearLayout(getContext());
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list);
+        int shown = 0;
+        for (int i = 0; i < GEAR_ENTRIES; ++i) {
+            final int e = i * GEAR_SIZE, entry = i;
+            if (all[e + 2] == 0 || (all[e + 4] & 0xFF) != who || (all[e + 5] & 0xFF) != which) continue;
+            final String name = gearName(u16(all, e), who);
+            LinearLayout row = new LinearLayout(getContext());
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(24, 10, 24, 12);
+            row.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, i == current ? GOLD : RIM, 12));
+            LinearLayout top = new LinearLayout(getContext());
+            top.setOrientation(LinearLayout.HORIZONTAL);
+            top.addView(text(name, 21, TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if (i == current) top.addView(text("Equipped", 16, GOLD, true));
+            row.addView(top);
+            row.addView(text(gearSummary(all, e), 16, DIM, false));
+            row.setOnClickListener(i == current ? tick(v -> {
+                equipPick = -1;
+                lastEquip = "";
+                refresh();
+            }) : v -> equipGear(who, which, entry, name));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.setMargins(0, 8, 0, 0);
+            list.addView(row, rlp);
+            ++shown;
+        }
+        if (shown == 0) list.addView(text(NAMES[who] + " has no " + (which == 0 ? "weapons." : "armor."), 19, DIM, false));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        slp.setMargins(0, 6, 0, 0);
+        equipBody.addView(scroll, slp);
+        help.setText("Tap a " + (which == 0 ? "weapon" : "piece of armor") + " to put it on " + NAMES[who] + ".");
+    }
+
+    /** Puts gear entry `entry` on character `who` with the game's own routines (between frames, the game keeps running). */
+    private void equipGear(final int who, final int which, final int entry, final String name) {
+        if (busy) return;
+        if (inBattle || DualActivity.peek1(MENU_OPEN, 1) != 0) {
+            gameSound(SOUND_ERROR);
+            help.setText(inBattle ? "Gear can't be changed from here during a battle." : "Close the game's menu first.");
+            return;
+        }
+        busy = true;
+        gameSound(SOUND_SELECT);
+        help.setText("Putting " + name + " on " + NAMES[who] + "...");
+        host.presses().execute(() -> {
+            boolean ran;
+            try {
+                ran = SphereActions.guestCall(EQUIP, who, which, entry) >= 0 && SphereActions.guestCall(EQUIP_RECALC, who, 0) >= 0;
+            } catch (InterruptedException e) {
+                ran = false;
+            }
+            final boolean done = ran && DualActivity.peek1(CHAR_BASE + who * CHAR_SIZE + (which == 0 ? WEAPON : ARMOR), 1) == entry;
+            post(() -> {
+                busy = false;
+                if (!done) gameSound(SOUND_ERROR);
+                equipPick = -1;
+                lastEquip = "";
+                refresh();
+                help.setText(done ? NAMES[who] + " equipped " + name + "." : "The game did not take the change.");
+            });
+        });
     }
 
     private static boolean learnedBit(byte[] chars, int o, int b) {
@@ -1452,6 +1573,7 @@ final class FfxMenu extends FrameLayout {
         if (which != PAGE_BATTLE) setBattleView(VIEW_COMMANDS);
         battleKey = "";
         lastEquip = lastAbility = "";
+        if (which != CMD_EQUIP) equipPick = -1;
         help.setText(which == CMD_ITEM ? "Tap an item, then who to use it on." : which == CMD_STATUS || which == CMD_EQUIP || which == CMD_ABILITY ? "Tap a name to see that character."
                 : which == PAGE_BATTLE ? "Tap a command. The pad moves through lists and targets on the main screen."
                 : which == PAGE_SPHERE ? "Drag to move, pinch or double tap to zoom, tap a node to see it." : "Select a command.");
