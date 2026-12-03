@@ -44,6 +44,10 @@ final class FfxMenu extends FrameLayout {
     static final int CHAR_BASE = 0x31B8B4, CHAR_SIZE = 0x94, GIL = 0x31A028, PLAY_SECONDS = 0x31639C;
     static final int INV_IDS = 0x31A1AC, INV_COUNTS = 0x31A3AC, INV_SLOTS = 112, ITEM_FIRST = 0x2000;
     static final int MENU_CURSOR = 0x67F9A8;
+    // where the party is: a u16 save field (found by walking from Kilika Woods, 70, into the Residential Area, 65) that numbers the
+    // place in the game's place-name table, two names a place (the long one its menu shows by Location, then a short one). The
+    // table stays in memory; it starts "None", "None", "Zanarkand - Stadium" and has 349 places.
+    static final int PLACE = 0x3162EE, PLACE_COUNT = 349;
     // the game's own menu, for using an item through it: open flag, screen state (26 = Item), list or tabs, tab cursor, list cursor
     // row/column, the target pop-up's open flag and cursor, and the order the party is listed in (character numbers, 0xFF after)
     static final int MENU_OPEN = 0x320770, MENU_STATE = 0x323B7C, ITEM_IN_LIST = 0x67E74D, ITEM_TAB = 0x67E750, ITEM_ROW = 0x67E6B8,
@@ -140,7 +144,9 @@ final class FfxMenu extends FrameLayout {
     }
 
     private final Host host;
-    private final TextView help, time, gil;
+    private final TextView help, time, gil, place, placeLabel;
+    private String[] placeNames;
+    private int placeSearchTick = -100;
     private final FrameLayout body;
     private final LinearLayout home, itemPage, statusPage, partyColumn, itemGrid, statusTabs, statusTable;
     private final Card[] cards = new Card[NAMES.length];
@@ -515,7 +521,16 @@ final class FfxMenu extends FrameLayout {
         footer.addView(text("Time", 14, DIM, false));
         time = text("-", 21, TEXT, true);
         time.setPadding(16, 0, 0, 0);
-        footer.addView(time, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        footer.addView(time);
+        placeLabel = text("Location", 14, GOLD, true);
+        placeLabel.setPadding(40, 0, 0, 0);
+        placeLabel.setVisibility(View.INVISIBLE);
+        footer.addView(placeLabel);
+        place = text("", 18, TEXT, true);
+        place.setPadding(14, 0, 24, 0);
+        place.setSingleLine(true);
+        place.setEllipsize(TextUtils.TruncateAt.END);
+        footer.addView(place, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         gil = text("-", 21, TEXT, true);
         footer.addView(gil);
         TextView gilLabel = text("Gil", 14, GOLD, true);
@@ -1506,6 +1521,27 @@ final class FfxMenu extends FrameLayout {
 
     private String modeDesc(int m) {
         return modeDescs != null && m >= 0 && m < modeDescs.length && modeDescs[m] != null ? modeDescs[m] : "";
+    }
+
+    /** The place names, from the game's table (the long name of each place: every other string). */
+    private void loadPlaceNames() {
+        if (placeNames != null || ticks - placeSearchTick < 50) return;
+        placeSearchTick = ticks;
+        byte[] none = encode("None");
+        int at = DualActivity.nativeFind(join(none, new byte[]{0}, none, new byte[]{0}, encode("Zanarkand - Stadium")), 0x100000, 0x2000000);
+        if (at < 0) return;
+        String[] names = strings(at, 12500, PLACE_COUNT, 2);
+        if (names[PLACE_COUNT - 1] != null) placeNames = names;
+    }
+
+    /** The bottom bar's Location, as the game's menu shows it. */
+    private void refreshPlace() {
+        loadPlaceNames();
+        final int p = DualActivity.peek1(PLACE, 2);
+        String name = placeNames != null && p >= 0 && p < placeNames.length ? placeNames[p] : null;
+        if (name != null && (name.isEmpty() || name.equals("None"))) name = null;
+        placeLabel.setVisibility(name == null ? View.INVISIBLE : View.VISIBLE);
+        place.setText(name == null ? "" : name);
     }
 
     /** The modes' descriptions ("Warrior", "-", "Charges when ...", "-" per mode): part of the game's menu text, always in memory. */
@@ -2532,6 +2568,7 @@ final class FfxMenu extends FrameLayout {
         int seconds = DualActivity.peek1(PLAY_SECONDS, 4);
         time.setText(String.format("%d:%02d", seconds / 3600, seconds / 60 % 60));
         gil.setText(String.valueOf(DualActivity.peek1(GIL, 4) & 0xFFFFFFFFL));
+        if (ticks % 10 == 1) refreshPlace();
 
         if (page == CMD_STATUS) {
             int o = statusChar * CHAR_SIZE;
