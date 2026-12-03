@@ -130,6 +130,9 @@ bool load_state(const std::uint8_t *data, std::size_t size);
 bool halted();
 const std::string &halt_reason();
 std::uint64_t frame_count();
+// Pictures the video decoder (IPU) has been given to decode or convert since the start: it goes up while a film plays (a host
+// that shows something else meanwhile, such as the Android app's lower screen, reads it from any thread).
+std::uint64_t film_decodes();
 
 bool display_frame(std::vector<std::uint32_t> &rgba, std::uint32_t &width, std::uint32_t &height);
 

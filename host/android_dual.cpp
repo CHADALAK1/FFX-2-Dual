@@ -167,6 +167,9 @@ JNIEXPORT jlong JNICALL Java_com_ps2native_ffx_DualActivity_nativeGuestResult(JN
 // Off: the game's menu stays on the main screen even when the rule says it is open.
 JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeRouteMenu(JNIEnv *, jclass, jboolean on) { g_route_enabled.store(on == JNI_TRUE); }
 
+// The video decoder's count of pictures since the start (ps2::film_decodes): while it goes up a film is playing.
+JNIEXPORT jlong JNICALL Java_com_ps2native_ffx_DualActivity_nativeFilmDecodes(JNIEnv *, jclass) { return static_cast<jlong>(ps2::film_decodes()); }
+
 // The speed of the last second into out[6] (host/window.hpp, speed_now): frames a second, pictures a second, CPU %, GPU %, EE
 // instructions and VU1 programs the interpreters ran a second.
 JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeSpeed(JNIEnv *env, jclass, jfloatArray out) {

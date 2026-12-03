@@ -118,6 +118,22 @@ final class FfxMenu extends FrameLayout {
     // Kilika; commands, lists, targets and actions in battle; the field, the menu and right after a battle). The targeting flag
     // stays 1 after a battle that ended while targeting, so this is what ends the panel.
     static final int ON_FIELD = 0x310774;
+    // The field's state word (record 0 of the engine's, which the event scripts' native functions change): bit 1 is on while the
+    // player has control (the scripts' functions 005D and 005E, enable and disable player control, set and clear it, so it is off
+    // through cutscenes; in every RAM dump so far it was off in the opening's cutscenes and on the title, and on wherever Tidus could
+    // walk, Zanarkand and Kilika), bit 12 while the menu may be opened (function 00E9), bit 31 in a battle.
+    static final int FIELD_STATE = 0x571248, FIELD_CONTROL = 1 << 1, FIELD_BATTLE = 1 << 31;
+
+    /** No game loaded yet (the place is "None"): the pictures at start, the title and its load screen. */
+    static boolean onTitle() {
+        return DualActivity.peek1(PLACE, 2) == 0;
+    }
+
+    /** A cutscene, or a talk: the player has no control, outside a battle. */
+    static boolean playerWaits() {
+        final int s = DualActivity.peek1(FIELD_STATE, 4);
+        return (s & FIELD_CONTROL) == 0 && (s & FIELD_BATTLE) == 0;
+    }
     // the front line's HP and MP as the battle shows them (found in a battle in Kilika Woods, with each character's HP set apart):
     // three slots 0x90 apart from BATTLE_HP, in the order the game lists them; +0 HP, +0x18 MP. Who is in each slot: u16 character
     // numbers from BATTLE_WHO. Max HP and MP come from the character blocks.

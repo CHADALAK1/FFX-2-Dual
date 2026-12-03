@@ -697,6 +697,7 @@ std::string quick_newest_state() { return {}; }
 #endif
 
 std::uint64_t frame_count() { return g_frames; }
+std::uint64_t film_decodes() { return ipu::decode_commands(); }
 
 bool load_elf(const std::string &path, std::uint32_t &entry) {
     std::ifstream file(os::path(path), std::ios::binary);

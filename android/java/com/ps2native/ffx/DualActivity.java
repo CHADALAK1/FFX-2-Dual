@@ -11,6 +11,7 @@ import android.hardware.display.DisplayManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
@@ -39,7 +40,8 @@ import java.util.List;
  * The game on the main screen (SDL) and, on a second screen (the AYN Thor's lower one), a live menu that is always there:
  * the party's HP and MP and other values read from the game's memory, plus touch buttons that press controller buttons.
  * While the game's own menu is open it is shown on the second screen instead (host/android_dual.cpp routes the pictures there)
- * and the main screen keeps the last picture of the game.
+ * and the main screen keeps the last picture of the game. On the title screens, in cutscenes and while a film plays the second
+ * screen shows the game's logo over a night sky instead (LogoView; the title's own menus then stay on the main screen).
  *
  * What the values are and where they live in memory comes from bottom_screen.txt in the app's files folder (see readConfig).
  */
@@ -53,6 +55,7 @@ public class DualActivity extends SDLActivity {
     static native void nativeMenuRule(int addr, int size, int mask, int value);
     static native boolean nativeMenuOpen();
     static native void nativeRouteMenu(boolean on);
+    static native long nativeFilmDecodes();
     static native boolean nativeDumpRam(String path);
     static native int nativeFind(byte[] pattern, int from, int to);
     static native int nativeGuestCall(int address, int a0, int a1, int a2, int a3);
@@ -360,6 +363,7 @@ public class DualActivity extends SDLActivity {
     final class BottomScreen extends Presentation {
         private SurfaceView gameMenu;   // the game's own menu, while it is open
         private FfxMenu live;           // the live menu (FFX), covering it otherwise
+        private LogoView logo;          // the logo page, over both: title screens, cutscenes and films
         private Config config;
         private final ExecutorService presses = Executors.newSingleThreadExecutor();  // one tap's button presses after another
         private float downX, downY;
@@ -491,10 +495,41 @@ public class DualActivity extends SDLActivity {
             live = new FfxMenu(getContext(), () -> presses);
             live.setGameView(gameMenu);
             root.addView(live, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            logo = new LogoView(getContext(), new File(getExternalFilesDir(null), "logo.png"));
+            root.addView(logo, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            nativeRouteMenu(true);  // as keepMenuUp starts (a screen made again after one that kept the title's menu up)
             setContentView(root);
         }
 
-        /** Every 100 ms: the config file (when it changed), which of the two layers shows, and the live menu. */
+        // When the logo page shows: on the title screens at once; in a cutscene once the player has had no control for 2 s (a door,
+        // a chest or a few words with someone pass without it); while a film plays (the video decoder had work in the last second).
+        // It goes 0.3 s after none of that holds any more (a cutscene can hand control back for a moment). The game's own menu
+        // comes first, except on the title screens: there it stays on the main screen (the load screen is a menu too).
+        private static final long CUTSCENE_MS = 2000, FILM_MS = 1000, LEAVE_MS = 300;
+        private long waitsSince = -1, filmSeen = Long.MIN_VALUE / 2, filmDecodes = -1, reasonGone = -1;
+        private boolean keepMenuUp = false;  // the game's menu kept on the main screen: from the title until its menu has closed
+
+        private boolean logoWanted(long now, boolean menuOpen) {
+            final boolean title = FfxMenu.onTitle();
+            // back to normal only once the menu is closed, so the load screen does not jump down as the save loads
+            final boolean keep = title || (keepMenuUp && menuOpen);
+            if (keep != keepMenuUp) {
+                keepMenuUp = keep;
+                nativeRouteMenu(!keep);
+            }
+            final long decodes = nativeFilmDecodes();
+            if (filmDecodes >= 0 && decodes != filmDecodes) filmSeen = now;
+            filmDecodes = decodes;
+            if (FfxMenu.playerWaits()) {
+                if (waitsSince < 0) waitsSince = now;
+            } else waitsSince = -1;
+            if (keepMenuUp) return true;
+            if (menuOpen) return false;
+            return now - filmSeen < FILM_MS || (waitsSince >= 0 && now - waitsSince >= CUTSCENE_MS);
+        }
+
+        /** Every 100 ms: the config file (when it changed), which of the layers shows, and the live menu. */
         void refresh() {
             File f = new File(getExternalFilesDir(null), "bottom_screen.txt");
             long stamp = f.exists() ? f.lastModified() : 0;
@@ -502,8 +537,18 @@ public class DualActivity extends SDLActivity {
                 configStamp = stamp;
                 config = readConfig();
             }
-            live.setVisibility(nativeMenuOpen() ? View.GONE : View.VISIBLE);
-            if (live.getVisibility() == View.VISIBLE) live.refresh();
+            final long now = SystemClock.uptimeMillis();
+            final boolean menuOpen = nativeMenuOpen();
+            boolean showLogo = logoWanted(now, menuOpen);
+            final boolean menuHere = menuOpen && !keepMenuUp;  // the game's menu is on this screen
+            if (showLogo || menuHere) reasonGone = -1;
+            else if (logo.shown()) {
+                if (reasonGone < 0) reasonGone = now;
+                showLogo = now - reasonGone < LEAVE_MS;
+            }
+            logo.setShown(showLogo);
+            live.setVisibility(menuHere ? View.GONE : logo.covering() ? View.INVISIBLE : View.VISIBLE);
+            if (!menuHere) live.refresh();
             else live.whileGameMenuOpen();
         }
     }
