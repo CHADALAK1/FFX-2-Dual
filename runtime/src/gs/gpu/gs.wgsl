@@ -41,6 +41,13 @@ override EXPLICIT_FMA: bool = false;
 // the host builds the draw program twice: HAS_MIP = false (plain, the one every draw without mipmap words uses, built at start) and
 // HAS_MIP = true (built in the background, used by the batches that carry a mipmap table). With false every use below folds away.
 override HAS_MIP: bool = false;
+// The draw program for batches whose textured shapes all read a decoded copy of their texture at its own size (setup word 24, plan_decodes in
+// gpu.cpp; no HD override), from level 0 only (no set-up can reach a level above 0, mip_top_of; mipmap words may still pick the filter), and
+// none of which reads an upscaled picture (kUpscaledSource). gpu.cpp picks it per batch (dec_only_batch) and builds it with HAS_MIP = true;
+// it leaves out the texels read in place, the palettes, the levels and the upscaled copies. Those paths made the whole program slower on the
+// Adreno 740, on every shape and whether a shape took them or not: the battle transition's batch of 1856 lines ran in 20.8 ms with them and
+// in 8.8 ms without (the same pixels).
+override DEC_ONLY: bool = false;
 
 // Where a*b+c is fused into one rounding differs between shader compilers: FXC and the graphics drivers fuse their own way and
 // Microsoft's DXC another, which moved a colour or a texel position by the last bit on a few pixels (docs/speed.md, section DXC).
@@ -1002,7 +1009,35 @@ fn sample_upscaled(s: Setup, uin: f32, vin: f32) -> u32 {
     return blend4(tap_upscaled(s, x0, y0), tap_upscaled(s, x0 + 1, y0), tap_upscaled(s, x0, y0 + 1), tap_upscaled(s, x0 + 1, y0 + 1), u - f32(x0), v - f32(y0));
 }
 
+// DEC_ONLY's sampling: sample() for a set-up with a decoded copy at the texture's own size, read by a shape that is not an upscaled picture
+// (so never rt_copy, the HD path, sample_upscaled or the in-place 32-bit read).
+fn sample_decoded(s: Setup, uin: f32, vin: f32) -> u32 {
+    let base = s.dec & 0x0FFFFFFFu;
+    let last = arrayLength(&decoded) - 1u;
+    if (!has(s, F_BILINEAR)) {
+        return decoded[min(base + (texel_y(s, i32(floor(vin))) << s.tw) + texel_x(s, i32(floor(uin))), last)];
+    }
+    let u = uin - 0.5;
+    let v = vin - 0.5;
+    let x0 = i32(floor(u));
+    let y0 = i32(floor(v));
+    var fx = u - f32(x0);
+    var fy = v - f32(y0);
+    if (sharp_sprite) {
+        fx = sharpen(fx);
+        fy = sharpen(fy);
+    }
+    let xa = texel_x(s, x0);
+    let xb = texel_x(s, x0 + 1);
+    let ya = base + (texel_y(s, y0) << s.tw);
+    let yb = base + (texel_y(s, y0 + 1) << s.tw);
+    return blend4(decoded[min(ya + xa, last)], decoded[min(ya + xb, last)], decoded[min(yb + xa, last)], decoded[min(yb + xb, last)], fx, fy);
+}
+
 fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
+    if (DEC_ONLY) {
+        return sample_decoded(s, uin, vin);
+    }
     if (rt_copy) {
         return sample_scaled(s, uin, vin);
     }
@@ -1095,7 +1130,7 @@ fn blend_levels(a: u32, b: u32, f: f32) -> u32 {
 // K = 0, MMAG bilinear, MMIN nearest (so always MMAG, level 0), and without that sampling the finer rows of the last line blended in texture
 // row 384, memory past the picture (a line along the bottom of its movies at 2x and 3x).
 fn mip_levels(s: Setup) -> bool {
-    if (!HAS_MIP || s.mip == 0u) {
+    if (DEC_ONLY || !HAS_MIP || s.mip == 0u) {  // (DEC_ONLY: no set-up of the batch reads a level above 0)
         return false;
     }
     let mxl = (s.mip >> 1u) & 7u;
@@ -1362,7 +1397,10 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         }
         let levels = select(1u, 2u, p.frac > 0.0);
         var t = 0u;
-        for (var i = 0u; i < levels; i = i + 1u) {
+        if (DEC_ONLY) {  // level 0 (p.level is 0 for every set-up of the batch)
+            t = sample(base, u, v, k);
+        }
+        for (var i = 0u; i < select(levels, 0u, DEC_ONLY); i = i + 1u) {
             let n = p.level + i;
             var l = base;
             var lu = u;

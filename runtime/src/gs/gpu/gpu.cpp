@@ -166,6 +166,14 @@ WGPUComputePipeline g_raster_strips[kBuilds] = {}, g_raster_strips_mip[kBuilds] 
 std::thread *g_raster_mip_thread = nullptr;  // never destroyed: a running thread's destructor at exit would end the program
 std::atomic<bool> g_raster_mip_ready{false};
 std::mutex g_raster_mip_lock;
+// The draw program without the general texture path (DEC_ONLY in gs.wgsl) for the batches dec_only_batch picks, built in a thread of its own
+// beside the start. Until it is there such a batch runs the plain or the mipmap program, with the same pixels. PS2_GPU_DEC_PROGRAM=0 leaves it
+// out (an A/B aid); PS2_GPU_DEC_PROGRAM=wait makes the first such batch wait for it (tests that must run it).
+WGPUComputePipeline g_raster_dec[kBuilds] = {};
+std::thread *g_raster_dec_thread = nullptr;  // never destroyed, as g_raster_mip_thread
+std::atomic<bool> g_raster_dec_ready{false};
+bool g_dec_program = true, g_dec_wait = false;
+bool g_dec_planned = false;  // the program is built or being built (compile_pipelines): only then do batches pick it or decode for it
 
 struct Command {
     Pipeline pipeline;
@@ -176,6 +184,7 @@ struct Command {
     // kUpload, kCopyWrite, kRaster: every thread writes whole words of graphics memory that no other thread of the command writes (32- and 24-bit
     // pixels, and uploads that take a word per thread, emit_pre), so the build without atomics may run it
     bool own_words = false;
+    bool dec = false;  // kRaster only: the batch may run the program without the general texture path (g_raster_dec, dec_only_batch)
 };
 
 // Whether the threads of a command that writes pixels of format `psm` each write whole words of their own: one pixel is one word only in the 32-
@@ -195,6 +204,13 @@ Build build_of(const Command &c) {
 WGPUComputePipeline pipeline_of(const Command &c) {
     const Build b = build_of(c);
     if (c.pipeline != kRaster) return g_pipelines[b][c.pipeline];
+    if (c.dec && !c.strips) {
+        if (g_dec_wait && !g_raster_dec_ready.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(g_raster_mip_lock);
+            if (g_raster_dec_thread && g_raster_dec_thread->joinable()) g_raster_dec_thread->join();
+        }
+        if (g_raster_dec_ready.load(std::memory_order_acquire) && g_raster_dec[b]) return g_raster_dec[b];
+    }
     if (!c.mip) return c.strips ? g_raster_strips[b] : g_pipelines[b][kRaster];
     if (!g_raster_mip_ready.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(g_raster_mip_lock);
@@ -232,6 +248,7 @@ struct BenchInfo {
     std::uint32_t prims = 0, tiles = 0, entries = 0, snapshot = 0;
     std::uint32_t kinds[4] = {};  // triangles, sprites, lines, points
     std::uint32_t textured = 0, blended = 0, ztest = 0, zwrite = 0, atest = 0, bilinear = 0, fog = 0, date = 0;
+    std::uint32_t decoded = 0;  // textured shapes whose set-up reads a decoded copy (setup word 24, plan_decodes)
     std::uint32_t fpsm = 0, tpsm = 0, setups = 0;
     double area = 0, bbox = 0;  // pixels the shapes cover (triangles: from their area, sprites: the rectangle) and pixels in their bounding boxes
 };
@@ -544,6 +561,7 @@ struct Batch {
     std::vector<std::uint32_t> setups;
     std::vector<std::uint32_t> mips;  // kMipWords per setup, the same index as `setups` (make_mip)
     bool any_mip = false;             // a setup of the batch has mipmap words that are not zero: the table goes to the chip
+    bool upscaled = false;            // a shape of the batch reads an upscaled picture (kUpscaledSource)
     std::uint32_t setup_serial = 0;  // the cache serial of the setup that is the last one of `setups`; 0: none (see draw)
     std::uint64_t key = ~0ull;
     int minx = 1 << 30, miny = 1 << 30, maxx = -1, maxy = -1;
@@ -2598,6 +2616,29 @@ std::vector<Decode> g_decodes;   // the decodes this batch dispatches
 std::vector<Decode> g_assigned;  // every decoded texture a setup of this batch reads, dispatched or kept, for setups that share it
 std::vector<double> g_setup_taps;  // per setup of the batch: pixels in the boxes of its shapes (plan_decodes, filled when first asked)
 
+std::uint32_t mip_top_of(const std::uint32_t *mip);
+
+// Whether the batch may run the draw program without the general texture path (DEC_ONLY in gs.wgsl, g_raster_dec): every textured set-up reads a
+// decoded copy at the texture's own size (word 24 after plan_decodes: not ~0, no HD override) and no mip level above 0 (mip_top_of), and no shape
+// reads an upscaled picture. That program reads such textures as the others do, so the pixels are the same with either.
+// dec_only_missing: the textured set-ups that lack only a decoded copy for it, ~0u when something else rules it out.
+std::uint32_t dec_only_missing() {
+    const Batch &b = g_batch;
+    if (!g_dec_planned || b.upscaled || g_strips || g_split) return ~0u;
+    const std::size_t setups = b.setups.size() / kSetupWords;
+    const bool mips = b.any_mip && b.mips.size() == setups * kMipWords;
+    std::uint32_t missing = 0;
+    for (std::size_t i = 0; i < setups; ++i) {
+        const std::uint32_t *w = b.setups.data() + i * kSetupWords;
+        if (!(w[0] & 2u)) continue;
+        if (mips && mip_top_of(b.mips.data() + i * kMipWords) != 0) return ~0u;
+        if (w[24] == ~0u) ++missing;
+        else if ((w[24] >> 28) != 0) return ~0u;  // an HD override's copy
+    }
+    return missing;
+}
+bool dec_only_batch() { return dec_only_missing() == 0; }
+
 void plan_decodes(std::uint32_t prims) {
     Batch &b = g_batch;
     g_decodes.clear();
@@ -2642,100 +2683,130 @@ void plan_decodes(std::uint32_t prims) {
     if (!big && !(cache && g_dec_small)) return;  // a small batch decodes nothing, but may read what is kept
     ++g_dec_batch;
     static const int kKey[] = {12, 13, 14, 15, 16, 17, 20, 22};
-    for (std::uint32_t i = 0; i < setups; ++i) {
-        std::uint32_t *w = b.setups.data() + i * kSetupWords;
-        if (!(w[0] & 2u) || w[24] != 0xFFFFFFFFu) continue;
-        const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
-        const std::uint32_t mu = (w[7] >> 24) & 3u, mv = (w[7] >> 26) & 3u;
-        const auto inside = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) { return mode < 2 || ((region & 0x3FFu) < (1u << size) && (region >> 16) < (1u << size)); };
-        // every set-up checks its own clamp or repeat region against the texture, also one that would share a decode (it reads past it otherwise)
-        if (!inside(mu, w[18], tw) || !inside(mv, w[19], th)) continue;
-        bool shared = false;
-        for (const Decode &d : g_assigned) {
-            const std::uint32_t *o = b.setups.data() + d.setup * kSetupWords;
-            bool same = (o[0] & 32768u) == (w[0] & 32768u);
-            for (int k : kKey) same = same && o[k] == w[k];
-            if (same) {
-                w[24] = d.offset;
-                shared = true;
-                break;
-            }
+    // Pass 0 decodes the textures worth it on their own. When that leaves the batch short of the draw program without the general texture
+    // path (DEC_ONLY in gs.wgsl, dec_only_batch) only by textures held back for their cost (a small batch's, or few taps for many texels),
+    // pass 1 decodes those as well, up to four texels a pixel of the batch's box: that program draws such a batch in a third to a half of the
+    // time (the battle transition's batches of 1764 and 1466 triangles), and a 256 x 256 decode takes ~22 us on the Adreno 740.
+    bool force = false;
+    std::uint32_t held_back = 0, in_place = 0;
+    double held_words = 0.0;
+    const auto held = [&](std::uint32_t words) {
+        ++held_back;
+        held_words += words;
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 1) {
+            const double box = static_cast<double>(std::max(b.maxx - b.minx + 1, 0)) * static_cast<double>(std::max(b.maxy - b.miny + 1, 0)) * g_scale * g_scale;
+            if (!held_back || dec_only_missing() != held_back || held_words > 4.0 * box) break;
+            force = true;
+            g_dec_count.in_place -= in_place;  // (decoded now)
         }
-        if (shared) continue;
-        const std::uint32_t words = 1u << (tw + th);
-        // Decoding costs the chip about one read per texel of the whole texture, reading in place about one per tap of the pixels that use it.
-        // A texture whose shapes cover few pixels is read in place, as a small batch's are (the same texels either way): Silent Hill 2 draws
-        // its 512 x 512 palette pages with a few pixels per set-up and many palettes, and decoded 6 to 8 million texels a frame for that.
-        // The pixels are the shapes' boxes (more than they cover), four taps each when filtered, and decoding wins from an eighth of the texels on.
-        const auto worth = [&] {
-            ensure_setup_taps();
-            const double taps = g_setup_taps[i] * ((w[0] & 16384u) ? 4.0 : 1.0) * g_scale * g_scale;
-            return taps * 8.0 >= static_cast<double>(words);
-        };
-        if (cache && tw <= 10 && th <= 10) {
-            std::uint64_t ident;
-            if (texture_id(w, ident) && !(g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1)))) {
-                ++g_dec_count.asked;
-                std::uint32_t key[8];
-                key_of(w, key);
-                const std::uint64_t pal = palette_id(w);
-                const auto [first, last] = g_kept_index.equal_range(kept_hash(key, pal, ident));
-                Kept *found = nullptr;
-                for (auto it = first; it != last && !found; ++it) {
-                    Kept &e = g_kept[it->second];
-                    if (e.pal == pal && e.ident == ident && std::equal(key, key + 8, e.key)) found = &e;
+        for (std::uint32_t i = 0; i < setups; ++i) {
+            std::uint32_t *w = b.setups.data() + i * kSetupWords;
+            if (!(w[0] & 2u) || w[24] != 0xFFFFFFFFu) continue;
+            const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
+            const std::uint32_t mu = (w[7] >> 24) & 3u, mv = (w[7] >> 26) & 3u;
+            const auto inside = [](std::uint32_t mode, std::uint32_t region, std::uint32_t size) { return mode < 2 || ((region & 0x3FFu) < (1u << size) && (region >> 16) < (1u << size)); };
+            // every set-up checks its own clamp or repeat region against the texture, also one that would share a decode (it reads past it otherwise)
+            if (!inside(mu, w[18], tw) || !inside(mv, w[19], th)) continue;
+            bool shared = false;
+            for (const Decode &d : g_assigned) {
+                const std::uint32_t *o = b.setups.data() + d.setup * kSetupWords;
+                bool same = (o[0] & 32768u) == (w[0] & 32768u);
+                for (int k : kKey) same = same && o[k] == w[k];
+                if (same) {
+                    w[24] = d.offset;
+                    shared = true;
+                    break;
                 }
-                if (found) {
-                    ++g_dec_count.found;
-                    found->used = g_serial;
-                    found->batch = g_dec_batch;
-                    w[24] = found->offset;
-                    g_assigned.push_back({i, found->offset, words});
-                    continue;
-                }
-                if (!big) continue;
-                if (!worth()) {
-                    ++g_dec_count.in_place;
-                    continue;
-                }
-                std::uint32_t offset;
-                if (kept_room(tw + th, offset)) {
-                    std::uint32_t at;
-                    if (!g_kept_free.empty()) {
-                        at = g_kept_free.back();
-                        g_kept_free.pop_back();
-                    } else {
-                        at = static_cast<std::uint32_t>(g_kept.size());
-                        g_kept.emplace_back();
+            }
+            if (shared) continue;
+            const std::uint32_t words = 1u << (tw + th);
+            // Decoding costs the chip about one read per texel of the whole texture, reading in place about one per tap of the pixels that use it.
+            // A texture whose shapes cover few pixels is read in place, as a small batch's are (the same texels either way): Silent Hill 2 draws
+            // its 512 x 512 palette pages with a few pixels per set-up and many palettes, and decoded 6 to 8 million texels a frame for that.
+            // The pixels are the shapes' boxes (more than they cover), four taps each when filtered, and decoding wins from an eighth of the texels on.
+            const auto worth = [&] {
+                if (force) return true;
+                ensure_setup_taps();
+                const double taps = g_setup_taps[i] * ((w[0] & 16384u) ? 4.0 : 1.0) * g_scale * g_scale;
+                return taps * 8.0 >= static_cast<double>(words);
+            };
+            if (cache && tw <= 10 && th <= 10) {
+                std::uint64_t ident;
+                if (texture_id(w, ident) && !(g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1)))) {
+                    if (!force) ++g_dec_count.asked;
+                    std::uint32_t key[8];
+                    key_of(w, key);
+                    const std::uint64_t pal = palette_id(w);
+                    const auto [first, last] = g_kept_index.equal_range(kept_hash(key, pal, ident));
+                    Kept *found = nullptr;
+                    for (auto it = first; it != last && !found; ++it) {
+                        Kept &e = g_kept[it->second];
+                        if (e.pal == pal && e.ident == ident && std::equal(key, key + 8, e.key)) found = &e;
                     }
-                    Kept &e = g_kept[at];
-                    std::copy(key, key + 8, e.key);
-                    e.pal = pal, e.ident = ident, e.used = g_serial, e.batch = g_dec_batch, e.offset = offset, e.order = tw + th, e.live = true;
-                    g_kept_index.emplace(kept_hash(key, pal, ident), at);
-                    ++g_dec_count.decoded;
-                    g_dec_count.decoded_words += words;
-                    w[24] = offset;
-                    g_decodes.push_back({i, offset, words});
-                    g_assigned.push_back({i, offset, words});
-                    continue;
+                    if (found) {
+                        ++g_dec_count.found;
+                        found->used = g_serial;
+                        found->batch = g_dec_batch;
+                        w[24] = found->offset;
+                        g_assigned.push_back({i, found->offset, words});
+                        continue;
+                    }
+                    if (!big && !force) {
+                        held(words);
+                        continue;
+                    }
+                    if (!worth()) {
+                        ++g_dec_count.in_place;
+                        ++in_place;
+                        held(words);
+                        continue;
+                    }
+                    std::uint32_t offset;
+                    if (kept_room(tw + th, offset)) {
+                        std::uint32_t at;
+                        if (!g_kept_free.empty()) {
+                            at = g_kept_free.back();
+                            g_kept_free.pop_back();
+                        } else {
+                            at = static_cast<std::uint32_t>(g_kept.size());
+                            g_kept.emplace_back();
+                        }
+                        Kept &e = g_kept[at];
+                        std::copy(key, key + 8, e.key);
+                        e.pal = pal, e.ident = ident, e.used = g_serial, e.batch = g_dec_batch, e.offset = offset, e.order = tw + th, e.live = true;
+                        g_kept_index.emplace(kept_hash(key, pal, ident), at);
+                        ++g_dec_count.decoded;
+                        g_dec_count.decoded_words += words;
+                        w[24] = offset;
+                        g_decodes.push_back({i, offset, words});
+                        g_assigned.push_back({i, offset, words});
+                        continue;
+                    }
+                    ++g_dec_count.refused;
                 }
-                ++g_dec_count.refused;
             }
+            // a picture (or no room): decoded for this submit only, after the kept part; never an upscaled picture the GS drew (its samples)
+            if (g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1))) continue;
+            if (!big && !force) {
+                held(words);
+                continue;
+            }
+            if (!worth()) {
+                ++g_dec_count.in_place;
+                ++in_place;
+                held(words);
+                continue;
+            }
+            if (g_decoded_used + words > kDecodedWords) continue;
+            ++g_dec_count.pictures;
+            g_dec_count.picture_words += words;
+            w[24] = kCachedWords + g_decoded_used;
+            g_decodes.push_back({i, w[24], words});
+            g_assigned.push_back({i, w[24], words});
+            g_decoded_used += words;
         }
-        if (!big) continue;
-        // a picture (or no room): decoded for this submit only, after the kept part
-        if (!worth()) {
-            ++g_dec_count.in_place;
-            continue;
-        }
-        if (g_decoded_used + words > kDecodedWords) continue;
-        if (g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1))) continue;
-        ++g_dec_count.pictures;
-        g_dec_count.picture_words += words;
-        w[24] = kCachedWords + g_decoded_used;
-        g_decodes.push_back({i, w[24], words});
-        g_assigned.push_back({i, w[24], words});
-        g_decoded_used += words;
     }
 }
 
@@ -2875,6 +2946,7 @@ void note_raster(std::uint32_t prims, std::uint32_t tiles, std::uint32_t entries
             info.bbox += bw * bh;
             info.area += (rec[1] & kKindMask) == 0 ? std::fabs(0.5 / static_cast<double>(u2f(rec[10]))) : bw * bh;
             info.textured += (flags & 2u) ? 1u : 0u;
+            info.decoded += ((flags & 2u) && b.setups[rec[0] * kSetupWords + 24] != 0xFFFFFFFFu) ? 1u : 0u;
             info.blended += (flags & 8u) ? 1u : 0u;
             info.ztest += (flags & 512u) ? 1u : 0u;
             info.zwrite += ((flags & 512u) && !(flags & 32u)) ? 1u : 0u;
@@ -2911,6 +2983,7 @@ void reset_batch() {
     b.setups.clear();
     b.mips.clear();
     b.any_mip = false;
+    b.upscaled = false;
     b.setup_serial = 0;
     g_batch_reads.clear();
     b.key = ~0ull;
@@ -3022,7 +3095,7 @@ void flush_batch() {
     // Every set-up of a batch has the same frame and depth buffer (gs.wgsl, raster), so the batch writes whole words of its own pixels when both are 32- or
     // 24-bit, or the depth is never written.
     const bool own_words = whole_words(b.fpsm) && (!b.zwrite || whole_words(b.zpsm));
-    g_commands.push_back({kRaster, std::min(groups, 1024u), (groups + 1023) / 1024, param, mip_offset != 0xFFFFFFFFu, lists.strips || g_split, own_words});
+    g_commands.push_back({kRaster, std::min(groups, 1024u), (groups + 1023) / 1024, param, mip_offset != 0xFFFFFFFFu, lists.strips || g_split, own_words, dec_only_batch()});
     g_shape_params.push_back(param);
     if (job) {  // the helper has the records; the slots wait for its numbers
         job->param = param;
@@ -3890,7 +3963,7 @@ void submit(WGPUTextureView present_view = nullptr) {
         pass = wgpuCommandEncoderBeginComputePass(enc, &cd);
     }
     Pipeline current = kPipelines;
-    bool current_mip = false, current_strips = false;  // a batch kept per strip runs another program (g_raster_strips)
+    bool current_mip = false, current_strips = false, current_dec = false;  // a batch kept per strip runs another program (g_raster_strips)
     Build current_build = kBuilds;
     ++g_submits;
     ++g_total_passes;
@@ -3912,12 +3985,13 @@ void submit(WGPUTextureView present_view = nullptr) {
         ++g_dispatches[c.pipeline];
         if (skip & (1u << c.pipeline)) continue;
         const Build build = build_of(c);
-        if (c.pipeline != current || c.mip != current_mip || c.strips != current_strips || build != current_build) {
+        if (c.pipeline != current || c.mip != current_mip || c.strips != current_strips || c.dec != current_dec || build != current_build) {
             wt::Scope s(wt::kSetPipeline);
             wgpuComputePassEncoderSetPipeline(pass, pipeline_of(c));
             current = c.pipeline;
             current_mip = c.mip;
             current_strips = c.strips;
+            current_dec = c.dec;
             current_build = build;
         }
         const std::uint32_t offset = c.param * kParamStride;
@@ -4109,17 +4183,18 @@ double bench_time(const std::vector<BenchBuffers> &bufs, unsigned skip, unsigned
         for (std::size_t i = 0; i < g_bench.subs.size(); ++i) {
             WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(enc, nullptr);
             Pipeline current = kPipelines;
-            bool current_mip = false, current_strips = false;
+            bool current_mip = false, current_strips = false, current_dec = false;
             for (std::size_t n = 0; n < g_bench.subs[i].commands.size(); ++n) {
                 const Command &c = g_bench.subs[i].commands[n];
                 if (skip & (1u << c.pipeline)) continue;
                 if (size_filter && size_filter <= 2 && c.pipeline == kRaster && ((c.x * c.y <= 8u) == (size_filter == 1))) continue;  // 1: leave out the small runs (8 tiles or fewer), 2: leave out the big ones
                 if (size_filter >= 3 && c.pipeline == kRaster && (g_bench_glow[i][n] != 0) == (size_filter == 3)) continue;  // 3: leave out the full-screen sprite passes (lane glow), 4: leave out all the others
-                if (c.pipeline != current || c.mip != current_mip || c.strips != current_strips) {
+                if (c.pipeline != current || c.mip != current_mip || c.strips != current_strips || c.dec != current_dec) {
                     wgpuComputePassEncoderSetPipeline(pass, pipeline_of(c));
                     current = c.pipeline;
                     current_mip = c.mip;
                     current_strips = c.strips;
+                    current_dec = c.dec;
                 }
                 const std::uint32_t offset = c.param * kParamStride;
                 wgpuComputePassEncoderSetBindGroup(pass, 0, bufs[i].group, 1, &offset);
@@ -4457,9 +4532,9 @@ void bench_run() {
                     if (info >= g_bench.subs[i].info.size() || g_bench.subs[i].info[info].index != n) continue;
                     const BenchInfo &b = g_bench.subs[i].info[info];
                     std::fprintf(stderr,
-                                 "[bench-run] %zu.%zu raster us %.1f tiles %u prims %u entries %u snapshot %u tri %u sprite %u line %u point %u tex %u blend %u ztest %u zwrite %u atest %u bilinear %u fog %u date %u fpsm %u tpsm %u setups %u area %.0f bbox %.0f\n",
+                                 "[bench-run] %zu.%zu raster us %.1f tiles %u prims %u entries %u snapshot %u tri %u sprite %u line %u point %u tex %u blend %u ztest %u zwrite %u atest %u bilinear %u fog %u date %u fpsm %u tpsm %u setups %u area %.0f bbox %.0f decoded %u mip %d dec %d\n",
                                  i, n, us, b.tiles, b.prims, b.entries, b.snapshot, b.kinds[0], b.kinds[1], b.kinds[2], b.kinds[3], b.textured, b.blended, b.ztest, b.zwrite,
-                                 b.atest, b.bilinear, b.fog, b.date, b.fpsm, b.tpsm, b.setups, b.area, b.bbox);
+                                 b.atest, b.bilinear, b.fog, b.date, b.fpsm, b.tpsm, b.setups, b.area, b.bbox, b.decoded, c.mip ? 1 : 0, c.dec ? 1 : 0);
                 }
             }
         wgpuBindGroupRelease(micro.group);
@@ -5096,6 +5171,8 @@ bool init(Mode m) {
     // default), 2 sharpest
     if (const char *sharp = std::getenv("PS2_SHARP_2D")) g_sharp_2d = std::clamp<std::uint32_t>(static_cast<std::uint32_t>(std::atoi(sharp)), 0u, 2u);
     g_scale_edges = os::env("PS2_SCALE_EDGES") != "0";
+    g_dec_program = os::env("PS2_GPU_DEC_PROGRAM") != "0";
+    g_dec_wait = os::env("PS2_GPU_DEC_PROGRAM") == "wait";
     g_copy_words = (1u << 20) * g_scale * g_scale;
     if (const int tile = std::atoi(os::env("PS2_TILE").c_str()); tile == 4 || tile == 8 || tile == 16) g_tile = tile;
     g_strips = os::env("PS2_GPU_STRIPS") == "1";
@@ -5270,6 +5347,7 @@ static bool compile_pipelines() {
     const bool has_edges = shader_text.empty() || shader_text.find("override EDGE_CLAMP") != std::string::npos;
     const bool has_strips = shader_text.empty() || shader_text.find("override STRIPS") != std::string::npos;
     const bool has_split = shader_text.empty() || shader_text.find("override SPLIT") != std::string::npos;
+    const bool has_dec = shader_text.empty() || shader_text.find("override DEC_ONLY") != std::string::npos;
     if (g_split && !has_split) {  // a shader from a file without SPLIT: whole tiles
         std::fprintf(stderr, "[gpu] the shader has no SPLIT, so every tile is drawn by one workgroup\n");
         g_split = false;
@@ -5290,13 +5368,14 @@ static bool compile_pipelines() {
     const bool edges = g_scale_edges;
     // `mip`: the draw program that reads mipmap levels (HAS_MIP in gs.wgsl); without it the program is the plain one. `strips`: the draw program for
     // lists per strip (STRIPS in gs.wgsl, PS2_GPU_STRIPS)
-    auto make_pipeline = [=](Build build, int entry, bool mip, bool strips = false) {
+    // `dec`: the draw program without the general texture path (DEC_ONLY in gs.wgsl, built with mip as well)
+    auto make_pipeline = [=](Build build, int entry, bool mip, bool strips = false, bool dec = false) {
         WGPUComputePipelineDescriptor cd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
         cd.layout = g_pipeline_layout;
         cd.compute.module = modules[build];
         cd.compute.entryPoint = view(kEntryPoints[entry]);
         // a shader loaded with PS2_GS_SHADER may lack the later constants; each is listed only when the shader declares it
-        WGPUConstantEntry constants[9];
+        WGPUConstantEntry constants[10];
         std::size_t count = 0;
         const auto set = [&](bool declared, const char *key, double value) {
             if (!declared) return;
@@ -5314,6 +5393,7 @@ static bool compile_pipelines() {
         set(has_strips, "STRIPS", strips && !g_split ? 1.0 : 0.0);  // (the plain programs get false and TILE rows)
         set(has_split, "SPLIT", strips && g_split ? 1.0 : 0.0);       // the strip programs of split tiles (PS2_GPU_STRIPS=2)
         set(has_strips, "ROWS", strips ? 2.0 : static_cast<double>(tile));
+        set(has_dec, "DEC_ONLY", dec ? 1.0 : 0.0);
         cd.compute.constantCount = count;
         cd.compute.constants = constants;
         return wgpuDeviceCreateComputePipeline(g_device, &cd);
@@ -5326,19 +5406,33 @@ static bool compile_pipelines() {
         delete g_raster_mip_thread;
         g_raster_mip_thread = nullptr;
     }
+    if (g_raster_dec_thread) {
+        if (g_raster_dec_thread->joinable()) g_raster_dec_thread->join();
+        delete g_raster_dec_thread;
+        g_raster_dec_thread = nullptr;
+    }
+    g_raster_dec_ready.store(false, std::memory_order_release);
     const auto release = [](WGPUComputePipeline &p) {
         if (p) wgpuComputePipelineRelease(p);
         p = nullptr;
     };
     for (int b = 0; b < kBuilds; ++b) {
         release(g_raster_mip[b]);
+        release(g_raster_dec[b]);
         release(g_raster_strips[b]);
         release(g_raster_strips_mip[b]);
         for (int i = 0; i < kPipelines; ++i) release(g_pipelines[b][i]);
     }
     g_raster_mip_ready.store(true, std::memory_order_release);  // nothing to wait for unless the thread below starts
     // the modules are released by whoever finishes last: this function after the plain programs, the thread after its one
-    auto users = std::make_shared<std::atomic<int>>(has_mip ? 2 : 1);
+    // (no strip variant: those batches never pick it; and not in the browser build, which has no threads and would build it at start)
+#ifdef __EMSCRIPTEN__
+    const bool want_dec = false;
+#else
+    const bool want_dec = has_dec && has_mip && g_dec_program && !g_strips && !g_split;
+#endif
+    g_dec_planned = want_dec;
+    auto users = std::make_shared<std::atomic<int>>(1 + (has_mip ? 1 : 0) + (want_dec ? 1 : 0));
     const auto release_module = [users, modules]() {
         if (users->fetch_sub(1) == 1)
             for (WGPUShaderModule m : modules)
@@ -5359,11 +5453,24 @@ static bool compile_pipelines() {
         std::fprintf(stderr, "[gpu] mipmap draw program %s in %.0f ms\n", failed ? "FAILED (levels are ignored)" : "compiled", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         release_module();
     };
+    const auto build_dec = [make_pipeline, release_module, wanted]() {
+        const auto start = std::chrono::steady_clock::now();
+        bool failed = false;
+        for (Build b : {kAtomic, kNonAtomic}) {
+            if (!wanted(b, kRaster)) continue;
+            failed = !(g_raster_dec[b] = make_pipeline(b, kRaster, true, false, true)) || failed;
+        }
+        if (!failed) g_raster_dec_ready.store(true, std::memory_order_release);
+        std::fprintf(stderr, "[gpu] draw program for decoded textures only %s in %.0f ms (PS2_GPU_DEC_PROGRAM=0 leaves it out)\n", failed ? "FAILED (not used)" : "compiled",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        release_module();
+    };
 #ifndef __EMSCRIPTEN__
     if (has_mip) {
         g_raster_mip_ready.store(false, std::memory_order_release);
         g_raster_mip_thread = new std::thread(build_mip);
     }
+    if (want_dec) g_raster_dec_thread = new std::thread(build_dec);
 #endif
     int built = 0;
     for (Build b : {kAtomic, kNonAtomic})
@@ -5376,6 +5483,7 @@ static bool compile_pipelines() {
     std::fprintf(stderr, "[gpu] %d shaders compiled in %.0f ms\n", built, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compile_start).count());
 #ifdef __EMSCRIPTEN__
     if (has_mip) build_mip();  // the browser build has no threads
+    if (want_dec) build_dec();  // (never: want_dec)
 #endif
     release_module();
     return true;
@@ -5629,8 +5737,10 @@ void draw(const State &st, const Vertex *v, int count) {
         if (texel_rect(setup, v, count, prim, fst, rect)) {
             const Range used = region(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3]);
             if (rendered(pages(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3])) ||
-                (!b.prims.empty() && used.overlaps(b.fb_range.lo, b.fb_range.hi)))
+                (!b.prims.empty() && used.overlaps(b.fb_range.lo, b.fb_range.hi))) {
                 rec[1] |= kUpscaledSource;
+                b.upscaled = true;
+            }
         }
     }
     rec[0] = setup_index;
