@@ -1159,7 +1159,7 @@ fn blend4(c00: u32, c10: u32, c01: u32, c11: u32, fx: f32, fy: f32) -> u32 {
 }
 
 fn read_frame(s: Setup, l: Loc, k: u32) -> u32 {
-    let raw = load_at(l, k);
+    let raw = (pix_f >> l.shift) & l.mask;
     switch s.fpsm {
         case 0x01u {
             return raw | 0x80000000u;
@@ -1188,31 +1188,30 @@ fn pack16(v: u32) -> u32 {
 fn write_frame(s: Setup, l: Loc, k: u32, c: u32, mask: u32) {
     switch s.fpsm {
         case 0x02u, 0x0Au {
-            let old = load_at(l, k);
+            let old = (pix_f >> l.shift) & l.mask;
             var m16 = pack16(mask);
             if ((mask & 0x80000000u) != 0u) {
                 m16 = m16 | 0x8000u;
             }
-            store_diff(l, k, old, (pack16(c) & ~m16) | (old & m16));
+            frame_store(l, k, old, (pack16(c) & ~m16) | (old & m16));
         }
         case 0x01u {
             let l32 = Loc(l.word, 0u, 0xFFFFFFFFu);
-            let old = load_at(l32, k);
+            let old = pix_f;
             let m = mask | 0xFF000000u;
-            store(l32, k, (c & ~m) | (old & m));
+            frame_store(l32, k, old, (c & ~m) | (old & m));
         }
         default {
             if (l.mask != 0xFFFFFFFFu) {
-                let old = load_at(l, k);
-                store_diff(l, k, old, (c & ~mask) | (old & mask));
+                let old = (pix_f >> l.shift) & l.mask;
+                frame_store(l, k, old, (c & ~mask) | (old & mask));
                 return;
             }
             var v = c;
             if (mask != 0u) {
-                let old = load_at(l, k);
-                v = (c & ~mask) | (old & mask);
+                v = (c & ~mask) | (pix_f & mask);
             }
-            store(l, k, v);
+            frame_store(l, k, 0u, v);
         }
     }
 }
@@ -1233,6 +1232,46 @@ struct Attr {
 // depend on nothing else, and working them out for every shape cost two table reads, each a trip to memory before the pixel's own.
 var<private> pix_fl: Loc;
 var<private> pix_zl: Loc;
+
+// The words of this thread's pixel in the frame and in the depth buffer: raster reads them for each shape that reaches the pixel, before its
+// set-up and sums, and the stores below keep them current. The depth test, the blend and the write used to read them where they needed them,
+// a trip to memory each that the shape then waited for; read first, the trip overlaps the set-up's and the shape's sums (battle transition
+// 41.5 to 40.0 ms of chip time a picture on the Thor, the same pixels). Within a shape nothing else changes this pixel's bits (a neighbour
+// sharing a 16-bit word flips only its own half); the one read after a write, of a partial depth word after the frame write, goes to memory
+// again in case the frame and the depth buffer share the word.
+var<private> pix_f: u32;
+var<private> pix_z: u32;
+
+// store and store_diff for the pixel's frame place, keeping pix_f: `old` is the pixel's bits now (shifted down)
+fn frame_store(l: Loc, k: u32, old: u32, value: u32) {
+    let w = l.word * SCALE * SCALE + k;
+    if (l.mask == 0xFFFFFFFFu) {
+        vram_store(w, value);
+        pix_f = value;
+        return;
+    }
+    let flip = (old ^ value) & l.mask;
+    if (flip != 0u) {
+        vram_xor(w, flip << l.shift);
+        pix_f = pix_f ^ (flip << l.shift);
+    }
+}
+
+// store for the pixel's depth place, keeping pix_z
+fn depth_store(k: u32, value: u32) {
+    let l = pix_zl;
+    let w = l.word * SCALE * SCALE + k;
+    if (l.mask == 0xFFFFFFFFu) {
+        vram_store(w, value);
+        pix_z = value;
+        return;
+    }
+    let flip = (((vram_load(w) >> l.shift) & l.mask) ^ value) & l.mask;
+    if (flip != 0u) {
+        vram_xor(w, flip << l.shift);
+        pix_z = pix_z ^ (flip << l.shift);
+    }
+}
 
 // The scissor, the scan mask and the depth test of a pixel, done by shade_at as soon as the shape's depth there is known, before its colour
 // and texture coordinates are worked out (plot then skips them). They only read, so doing them first changes nothing drawn; but in the God of
@@ -1256,7 +1295,7 @@ fn early(s: Setup, x: i32, y: i32, k: u32, zin: u32) -> bool {
         }
         if (ztst != 1u) {
             let z = min(zin, s.zmax);
-            let old = load_at(pix_zl, k) & s.zmax;
+            let old = ((pix_z >> pix_zl.shift) & pix_zl.mask) & s.zmax;
             if ((ztst == 2u && z < old) || (ztst == 3u && z <= old)) {
                 return false;
             }
@@ -1508,7 +1547,7 @@ fn plot(s: Setup, x: i32, y: i32, k: u32, at: Attr) {
         write_frame(s, fl, k, u32(r) | (u32(g) << 8u) | (u32(b) << 16u) | (out_a << 24u), mask);
     }
     if (write_z && zte) {
-        store(zl, k, z);
+        depth_store(k, z);
     }
 }
 
@@ -1857,17 +1896,44 @@ fn raster(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) l
     // when that side of the box excludes the pixel (all values are below 2048, a box is never empty, and a borrow out of the low half only
     // happens when the low half already says "outside").
     let xy = u32(x) | (u32(y) << 16u);
-    for (var h = first; h < first + count; h = h + 1u) {
-        let p = prims + ((data[lists + (h >> 1u)] >> ((h & 1u) * 16u)) & 0xFFFFu) * PRIM_WORDS;
-        let lo = data[p + 2u];
-        let hi = data[p + 3u];
+    // The next entry's shape words (its set-up index and box) are read one entry ahead and the list word after that two ahead: each entry
+    // otherwise waited for its list word, then for its shape's words, before its box test could start. Battle transition (1,856 lines across
+    // the screen, 85,769 entries) on the Thor: 44.4 to 41.5 ms of chip time a picture; Kilika 9.63 to 9.49 ms. (Each pixel walking the list on its
+    // own, or marking the lines that draw it first and then drawing only those, drew the same and was slower: threads on different shapes
+    // lose the reads and sums the whole group shares, and a second copy of the drawing code slowed every run.)
+    let end = first + count;
+    var np = 0u;
+    var nlo = 0u;
+    var nhi = 0u;
+    var nsi = 0u;
+    var nq = 0u;
+    if (count != 0u) {
+        np = prims + ((data[lists + (first >> 1u)] >> ((first & 1u) * 16u)) & 0xFFFFu) * PRIM_WORDS;
+        nsi = data[np];
+        nlo = data[np + 2u];
+        nhi = data[np + 3u];
+        let h1 = min(first + 1u, end - 1u);
+        nq = (data[lists + (h1 >> 1u)] >> ((h1 & 1u) * 16u)) & 0xFFFFu;
+    }
+    for (var h = first; h < end; h = h + 1u) {
+        let p = np;
+        let lo = nlo;
+        let hi = nhi;
+        let si = nsi;
+        np = prims + nq * PRIM_WORDS;
+        nsi = data[np];
+        nlo = data[np + 2u];
+        nhi = data[np + 3u];
+        let h2 = min(h + 2u, end - 1u);
+        nq = (data[lists + (h2 >> 1u)] >> ((h2 & 1u) * 16u)) & 0xFFFFu;
         if ((((xy - lo) | (hi - xy)) & 0x80008000u) != 0u) {
             continue;
         }
+        pix_f = vram_load(pix_fl.word * SCALE * SCALE + k);
+        pix_z = vram_load(pix_zl.word * SCALE * SCALE + k);
         // The set-up is read again for every shape that reaches the pixel, not kept from the shape before: its words are the same for the whole
         // group of threads and come from the cache, while a set-up kept across the loop (with the index it belongs to) cost the Intel compiler
         // more than the reads (draw program 5 to 6 % faster in the God of War fights).
-        let si = data[p];
         var s = load_setup(setups + si * SETUP_WORDS);
         if (HAS_MIP && mips != 0xFFFFFFFFu) {
             s.mip_at = mips + si * MIP_WORDS;
