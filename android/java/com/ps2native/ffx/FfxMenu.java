@@ -570,6 +570,12 @@ final class FfxMenu extends FrameLayout {
         airshipBody.setOrientation(LinearLayout.HORIZONTAL);
         airshipMap = new AirshipMap(context);
         airshipMap.setOnPick(this::airshipTap);
+        // in Search, a tap on the map moves the game's search cursor there (Search here then searches)
+        airshipMap.setOnSearch((x, z) -> {
+            if (airshipBusy) return;
+            help.setText("Moving the search cursor there...");
+            airshipRun(() -> Airship.searchTo(x, -z), null);
+        });
         airshipBody.addView(airshipMap, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.45f));
         airshipScroll = new android.widget.ScrollView(context);
         airshipScroll.setVerticalScrollBarEnabled(false);
@@ -2983,6 +2989,7 @@ final class FfxMenu extends FrameLayout {
             airshipFly.setAlpha(have || s.top == Airship.TOP_INPUT || s.top == Airship.TOP_SEARCH ? 1f : 0.45f);
         }
         airshipMap.set(ids, row, s.route, s.fromX, s.fromZ, s.markX, s.markZ);
+        airshipMap.setSearch(s.top == Airship.TOP_SEARCH, s.searchX, s.searchY);
         if (s.depth != airshipDepth || s.top != airshipTop) {
             airshipDepth = s.depth;
             airshipTop = s.top;
@@ -2992,7 +2999,7 @@ final class FfxMenu extends FrameLayout {
                     : "Tap a destination to see the way there on the main screen.")
                     : s.depth == 2 ? "Proceed? Tap Fly to go, or Back."
                     : s.top == Airship.TOP_INPUT ? "Tap OK past the message; the keyboard comes up here."
-                    : s.top == Airship.TOP_SEARCH ? "Move the main screen's cursor, then tap Search here."
+                    : s.top == Airship.TOP_SEARCH ? "Tap the map to move the cursor, then Search here."
                     : "Tap it again (or Fly) to go there, or tap another destination.");
         }
         if (checkOn) refreshChecklist(ids, row);

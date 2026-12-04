@@ -75,6 +75,16 @@ public class DualActivity extends SDLActivity {
         Thread.sleep(90);
     }
 
+    /** Buttons held down for `ms`, then let go (a short gap after, as press does). */
+    static void hold(int mask, int ms) throws InterruptedException {
+        remoteHeld = mask;
+        sendButtons();
+        Thread.sleep(ms);
+        remoteHeld = 0;
+        sendButtons();
+        Thread.sleep(90);
+    }
+
     static int peek1(int addr, int size) {
         int[] out = new int[1];
         nativePeek(new int[]{addr}, new int[]{size}, out);

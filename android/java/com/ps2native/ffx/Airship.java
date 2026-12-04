@@ -14,6 +14,11 @@ package com.ps2native.ffx;
  *    numbers, PLACES)
  *  - block + MARK_X and + MARK_Z: where the chosen destination is on the game's world map (floats; north is +z, east is +x);
  *    + TRAIL_X and + TRAIL_Z: the 17 points of the dotted route the map draws to it from where the airship is, evenly spaced
+ *  - in Search, block + SEARCH_X and + SEARCH_Y: the search cursor as Search shows it (X = x, Y = -z; + 0x1B4 the ground's
+ *    height there), copies of the cursor's model (its position at +0x10 of the record the block's word at +0x37CC points to).
+ *    Writing the model's position moves the cursor but leaves it stuck (the game keeps track of the ground under it), so the
+ *    page moves it with the d-pad: held, it starts slowly (100 ms 1.5 units, 200 ms 7.2, 400 ms 20) and then goes about
+ *    0.064 units a ms; X stops at 79.95 (found 2026-12-04)
  * The destination names are not in memory as text (the list's names come from elsewhere), so they are here with each place's
  * map position, read from the menu with the cursor on each row.
  */
@@ -24,6 +29,8 @@ final class Airship {
     static final int DEPTH = 0x11C, CURSOR = 0x40, LAST = 0x64, LIST_LAST = 0x68, LIST = 0x6C, MARK_X = 0x190, MARK_Z = 0x198,
             TRAIL_X = 0x1CC, TRAIL_Z = 0x254, TRAIL_POINTS = 17;
     static final int TOP_LIST = 0, TOP_INPUT = 1, TOP_SEARCH = 2;
+    static final int SEARCH_X = 0x1B0, SEARCH_Y = 0x1B8;
+    static final float SEARCH_MIN = 4f, SEARCH_MAX = 79.9f, SEARCH_NEAR = 0.8f;
 
     /** A destination: the game's number for it, its name in the list, and where it is on the world map. */
     static final class Place {
@@ -78,6 +85,7 @@ final class Airship {
         int[] ids = new int[0];  // the destination list
         float markX, markZ, fromX, fromZ;
         boolean route;            // the route (from, mark) is the list's: in the list, or at "Proceed?"
+        float searchX, searchY;   // in Search, its cursor as the game shows it (X = x, Y = -z)
     }
 
     private static int block = -1;
@@ -138,6 +146,8 @@ final class Airship {
         s.inList = s.depth == 1 && s.last == listLast && listLast != TOP_SEARCH;
         s.top = s.depth == 0 ? -1 : s.inList || s.depth == 2 ? TOP_LIST : s.cursor;
         s.route = s.top == TOP_LIST;
+        s.searchX = f32(b + SEARCH_X);
+        s.searchY = f32(b + SEARCH_Y);
         return s;
     }
 
@@ -217,6 +227,40 @@ final class Airship {
             waitDepth(1, 1500);
         }
         return false;
+    }
+
+    /** In Search, its cursor to the game's X `x` and Y `y` (Y = -z), one axis at a time, holding the d-pad for about as long as the
+     *  distance takes and then correcting. Returns null when it is there (within SEARCH_NEAR), else a message. */
+    static String searchTo(float x, float y) throws InterruptedException {
+        if (!open(TOP_SEARCH)) return "Search did not open.";
+        final float[] to = {clamp(x), clamp(y)};
+        final int[] at = {SEARCH_X, SEARCH_Y};
+        for (int axis = 0; axis < 2; ++axis) {
+            for (int step = 0; step < 8; ++step) {
+                final int b = block();
+                if (b < 0) return "The airship's menu closed.";
+                final float now = f32(b + at[axis]), d = to[axis] - now;
+                if (Math.abs(d) <= SEARCH_NEAR) break;
+                final int dir = axis == 0 ? (d > 0 ? DualActivity.RIGHT : DualActivity.LEFT) : (d > 0 ? DualActivity.DOWN : DualActivity.UP);
+                DualActivity.hold(dir, holdFor(Math.abs(d)));
+                Thread.sleep(100);
+                if (f32(b + at[axis]) == now) break;  // as far as it goes that way
+            }
+        }
+        final State s = read();
+        if (s == null) return "The airship's menu closed.";
+        return Math.abs(s.searchX - to[0]) <= 2 * SEARCH_NEAR && Math.abs(s.searchY - to[1]) <= 2 * SEARCH_NEAR ? null
+                : "The search cursor stopped short of that spot.";
+    }
+
+    private static float clamp(float v) {
+        return Math.max(SEARCH_MIN, Math.min(SEARCH_MAX, v));
+    }
+
+    /** How long to hold the d-pad to move `d` units: a little short of it, so the next step corrects rather than comes back. */
+    private static int holdFor(float d) {
+        if (d < 1.6f) return 90;
+        return (int) Math.min(2500, 88 + 0.9f * d / 0.064f);
     }
 
     /** Circle: one step back (out of the menu from the first one). */

@@ -22,11 +22,16 @@ import java.util.Map;
 /**
  * Spira as the airship's destination list knows it, drawn here (no art from the game): each destination in the list at its place on
  * the game's world map (north up), the pilgrimage's road between them, the airship where it is, and the route to the chosen one as
- * the game's own map shows it. A tap picks the nearest destination.
+ * the game's own map shows it. A tap picks the nearest destination; in Search, a tap is a spot to move the search cursor to, and
+ * the cursor is drawn where it is with its X and Y.
  */
 final class AirshipMap extends View {
     interface OnPick {
         void pick(int row);
+    }
+
+    interface OnSearch {
+        void search(float x, float z);  // a spot on the map (map units, north +z)
     }
 
     // the order of the pilgrimage, for the faint road between destinations (game place numbers)
@@ -37,6 +42,9 @@ final class AirshipMap extends View {
             label = new Paint(Paint.ANTI_ALIAS_FLAG), pill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float density;
     private OnPick onPick;
+    private OnSearch onSearch;
+    private boolean searching;
+    private float searchX, searchY, targetX = Float.NaN, targetZ;
 
     private int[] ids = new int[0];
     private int selected = -1;
@@ -69,6 +77,20 @@ final class AirshipMap extends View {
 
     void setOnPick(OnPick p) {
         onPick = p;
+    }
+
+    void setOnSearch(OnSearch s) {
+        onSearch = s;
+    }
+
+    /** Search open or not, and its cursor (the game's X and Y: Y = -z). */
+    void setSearch(boolean on, float x, float y) {
+        if (on == searching && (!on || (x == searchX && y == searchY))) return;
+        searching = on;
+        searchX = x;
+        searchY = y;
+        if (!on || (Float.isFinite(targetX) && Math.hypot(x - targetX, -y - targetZ) < 2 * Airship.SEARCH_NEAR)) targetX = Float.NaN;
+        invalidate();
     }
 
     /** The list, the chosen row (-1: none), and the route when the game shows one (from where the airship is to the chosen place). */
@@ -188,7 +210,37 @@ final class AirshipMap extends View {
             if (p == null) continue;
             labelAt(c, name(i), px(p[0]), py(p[1]), r * 1.4f, 12.5f * dp, Color.rgb(214, 228, 250), false, taken, w, h);
         }
-        if (route) postInvalidateOnAnimation();  // the moving dashes and the pulse
+        if (searching) searchCursor(c, w, h, dp);
+        if (route || searching) postInvalidateOnAnimation();  // the moving dashes and the pulse
+    }
+
+    /** Search's cursor: crosshairs across the map, a ring, and its X and Y; the spot tapped (while it goes there) as a faint ring. */
+    private void searchCursor(Canvas c, int w, int h, float dp) {
+        if (!Float.isFinite(searchX) || !Float.isFinite(searchY)) return;
+        final int pink = Color.rgb(255, 110, 170);
+        if (Float.isFinite(targetX)) {
+            fill.setStyle(Paint.Style.STROKE);
+            fill.setStrokeWidth(2 * dp);
+            fill.setColor(Color.argb(150, 255, 255, 255));
+            fill.setPathEffect(new DashPathEffect(new float[]{4 * dp, 4 * dp}, 0));
+            c.drawCircle(px(targetX), py(targetZ), 12 * dp, fill);
+            fill.setPathEffect(null);
+        }
+        final float x = px(searchX), y = py(-searchY);
+        line.setStrokeWidth(1.5f * dp);
+        line.setColor(Color.argb(110, 255, 110, 170));
+        c.drawLine(0, y, w, y, line);
+        c.drawLine(x, 0, x, h, line);
+        final float pulse = (float) (0.5 + 0.5 * Math.sin(SystemClock.uptimeMillis() / 220.0));
+        fill.setStyle(Paint.Style.STROKE);
+        fill.setStrokeWidth(3 * dp);
+        fill.setColor(Color.argb((int) (140 + 100 * pulse), 255, 110, 170));
+        c.drawCircle(x, y, (9 + 3 * pulse) * dp, fill);
+        fill.setStyle(Paint.Style.FILL);
+        fill.setColor(pink);
+        c.drawCircle(x, y, 3.5f * dp, fill);
+        labelAt(c, String.format(java.util.Locale.US, "X %.1f  Y %.1f", searchX, searchY), x, y, 16 * dp, 15 * dp, Color.rgb(255, 200, 225),
+                true, new ArrayList<>(), w, h);
     }
 
     private String name(int row) {
@@ -301,6 +353,14 @@ final class AirshipMap extends View {
                 return true;
             case MotionEvent.ACTION_UP:
                 if (Math.hypot(e.getX() - downX, e.getY() - downY) > 30 * density) return true;
+                if (searching) {
+                    if (onSearch == null || scale <= 0) return true;
+                    targetX = minX + (e.getX() - offX) / scale;
+                    targetZ = maxZ - (e.getY() - offY) / scale;
+                    invalidate();
+                    onSearch.search(targetX, targetZ);
+                    return true;
+                }
                 final int row = nearest(e.getX(), e.getY());
                 if (row >= 0 && onPick != null) onPick.pick(row);
                 return true;
