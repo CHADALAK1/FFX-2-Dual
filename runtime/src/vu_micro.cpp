@@ -572,7 +572,8 @@ void xgkick(Unit &u, std::uint32_t address) {
 // after the branch unit reads, and compiled game code counts on it (a loop
 // that decrements its counter just before testing it runs one pass more). A
 // flag reading instruction (FMAND, FCAND...) writing the register does not
-// delay it. PCSX2 calls this the branch VI delay.
+// delay it, and neither does a stall of the branch's own pair (below). PCSX2
+// calls this the branch VI delay.
 struct BranchView {
     struct Step {
         std::uint16_t before[16] = {};
@@ -600,6 +601,15 @@ struct BranchView {
         std::memcpy(view, r.vi, sizeof view);
         view[reg] = at(j).before[reg];
         u.branch_vi = view;
+    }
+    // A branch whose pair stalls reads its registers after the stall, so the write right before it counts (vu_ops.hpp,
+    // waits_on_previous): with the pipeline clock on, the issue cycle says whether the pair stalled; without it, a pair that waits
+    // for the one right before it always does.
+    static bool reads_after_stall(bool clock, bool stalled, std::uint32_t prev_lo, std::uint32_t prev_hi, std::uint32_t lo, std::uint32_t hi) {
+        if (hi & 0x80000000u) return false;
+        const std::uint32_t op = lo >> 25;
+        if (op != 0x28u && op != 0x29u && (op < 0x2Cu || op > 0x2Fu)) return false;
+        return clock ? stalled : waits_on_previous(vf_use(prev_lo, prev_hi), vf_use(lo, hi));
     }
     // Keep the registers as they are before this instruction for the next one.
     void snapshot(const Vu0Regs &r, std::uint16_t (&now)[16]) const { std::memcpy(now, r.vi, sizeof now); }
@@ -1423,6 +1433,7 @@ void run_fast(int n, std::uint32_t address) {
     static const bool record_jumps = !ps2::os::env("PS2_VU_RECORD").empty() || static_cast<bool>(g_options.on_vu_program);
     if (count && ++calls % 20000 == 0) std::fprintf(stderr, "[vu1] %llu calls, %llu instructions\n", (unsigned long long)calls, (unsigned long long)total);
     BranchView view;
+    std::uint32_t prev_lo = 0x8000033Cu, prev_hi = 0x000002FFu;  // the pair before (a NOP pair at the start)
     for (std::uint32_t steps = 0; steps < 1'000'000; ++steps, ++total) {
         if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
         std::uint32_t lo, hi;
@@ -1436,8 +1447,11 @@ void run_fast(int n, std::uint32_t address) {
         const std::uint32_t current = pc;
         pc = npc;
         npc = (npc + 8u) & u.code_mask;
+        bool stalled = false;
         if (clock) {
-            pipe.t = issue_cycle(d.use, pipe.t + 1u, vf_ready, vi_ready, pipe.q_ready, pipe.p_ready);
+            const std::uint32_t at = pipe.t + 1u;
+            pipe.t = issue_cycle(d.use, at, vf_ready, vi_ready, pipe.q_ready, pipe.p_ready);
+            stalled = pipe.t != at;
             if (d.use.p_set) pipe.p_ready = pipe.t + d.use.p_set;
             retire(d.use, pipe.t, vf_ready, vi_ready);
         } else {
@@ -1448,6 +1462,8 @@ void run_fast(int n, std::uint32_t address) {
         std::uint16_t was[16];
         view.snapshot(r, was);
         view.arm(u, r);
+        if (u.branch_vi && BranchView::reads_after_stall(clock, stalled, prev_lo, prev_hi, lo, hi)) u.branch_vi = nullptr;
+        prev_lo = lo, prev_hi = hi;
         if (hi & 0x80000000u) {
             r.i = lo;
         } else {
@@ -1556,6 +1572,7 @@ void run_reference(int n, std::uint32_t address) {
     std::uint32_t pc = address & u.code_mask, npc = (pc + 8u) & u.code_mask;
     bool ending = false;
     BranchView view;
+    std::uint32_t prev_lo = 0x8000033Cu, prev_hi = 0x000002FFu;  // the pair before (a NOP pair at the start)
     std::uint32_t last_poll = ~0u, last_poll_step = 0;
     for (std::uint32_t steps = 0; steps < 1'000'000; ++steps) {
         if (!(steps & 0xFFu) && halted()) return;  // the window was closed: a program that does not end must not hold the close up for seconds
@@ -1565,10 +1582,13 @@ void run_reference(int n, std::uint32_t address) {
         const std::uint32_t current = pc;
         pc = npc;
         npc = (npc + 8u) & u.code_mask;
+        bool stalled = false;
         if (clock) {
             Decoded &d = cache[current >> 3];
             if (!d.valid || d.lo != lo || d.hi != hi) d = decode_upper(lo, hi);
-            pipe.t = issue_cycle(d.use, pipe.t + 1u, vf_ready, vi_ready, pipe.q_ready, pipe.p_ready);
+            const std::uint32_t at = pipe.t + 1u;
+            pipe.t = issue_cycle(d.use, at, vf_ready, vi_ready, pipe.q_ready, pipe.p_ready);
+            stalled = pipe.t != at;
             if (d.use.p_set) pipe.p_ready = pipe.t + d.use.p_set;
             retire(d.use, pipe.t, vf_ready, vi_ready);
         } else {
@@ -1580,6 +1600,8 @@ void run_reference(int n, std::uint32_t address) {
         std::uint16_t was[16];
         view.snapshot(r, was);
         view.arm(u, r);
+        if (u.branch_vi && BranchView::reads_after_stall(clock, stalled, prev_lo, prev_hi, lo, hi)) u.branch_vi = nullptr;
+        prev_lo = lo, prev_hi = hi;
         if (hi & 0x80000000u) {
             r.i = lo;
         } else {

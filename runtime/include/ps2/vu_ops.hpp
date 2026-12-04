@@ -303,6 +303,21 @@ inline void retire(const VfUse &u, std::uint32_t cycle, std::uint32_t (&ready)[3
     if (u.vi_load) vi_ready[u.vi_load] = cycle + 4u;
 }
 
+// Whether the pair `cur` waits for a result of the pair `prev` right before it: a vector lane `prev` writes, an integer register
+// it loads, or the quotient or EFU result it starts. Such a pair stalls whatever came before (three cycles for a lane). A branch in
+// a pair that stalls reads its integer registers after the stall, so it sees what the instruction before wrote, not the value from
+// before that write (the branch VI delay; PCSX2's analyzeBranchVI skips its backup on a stall). Final Fantasy X's character
+// programs add the back-face test to the clip result right before such a branch (IADD vi01, vi01, vi03; IBEQ vi01, whose pair
+// waits for the vf26 the IADD's pair wrote): read from before the add, no back face was ever dropped and the dark back copies of
+// hair and fur were drawn over the lit front ones.
+inline bool waits_on_previous(const VfUse &prev, const VfUse &cur) {
+    for (unsigned i = 0; i < cur.nr; ++i)
+        for (unsigned k = 0; k < prev.nw; ++k)
+            if (cur.lanes_read[i] == prev.lanes_written[k]) return true;
+    if (prev.vi_load && ((cur.vi_reads >> prev.vi_load) & 1u)) return true;
+    return (prev.q_set && cur.q_wait) || (prev.p_set && cur.p_wait);
+}
+
 // The cycle an instruction pair issues at when it may not before `cycle`. The interpreters count these cycles in
 // FlagPipe::t: the pair waits for the registers it reads (and a WAITQ or divide for the last quotient, q_ready, a WAITP or
 // EFU instruction for the last EFU result, p_ready), so a result that was four cycles away when it was written can be read

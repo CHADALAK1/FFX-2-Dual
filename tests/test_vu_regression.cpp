@@ -252,6 +252,52 @@ int main() {
         if (!ok) failures++;
     }
 
+    printf("\n=== Test 5: Final Fantasy X back-face test: a branch whose pair stalls sees the IADD before it ===\n");
+    for (int unit = 0; unit < 2; ++unit) {
+        for (int stall = 0; stall < 2; ++stall) {
+            printf("--- Unit %d, %s ---\n", unit, stall ? "branch pair waits for the IADD pair's vf26" : "no stall");
+            // The words of FFX's character programs (0x0798, 0x07A0): the clip result (vi01) plus the back-face bit (vi03), then a
+            // branch past the ADC store when the sum is 0. The branch pair's FTOI0 waits for the vf26 its MINIi just wrote, so the
+            // branch issues three cycles late and reads the sum (the back face is dropped). Without the stall (a NOP upper in the
+            // IADD's pair) the branch VI delay applies as before and it reads vi01 from before the IADD.
+            // 0x00: IADDIU vi1, vi0, 0          0x08: IADDIU vi3, vi0, 1
+            // 0x10: IADD vi1, vi1, vi3 | MINIi.xyz vf26, vf26, I  (or NOP)
+            // 0x18: IBEQ vi1, vi0, 0x30 | FTOI0 vf29, vf26
+            // 0x20: NOP (delay slot)            0x28: IADDIU vi2, vi0, 1 (only when not taken)
+            // 0x30: [E] NOP                     0x38: NOP
+            const std::vector<std::array<std::uint32_t, 2>> pairs = {
+                {0x10010000u, 0x000002FFu},
+                {0x10030001u, 0x000002FFu},
+                {0x80030870u, stall ? 0x01C0D69Fu : 0x000002FFu},
+                {0x50010002u, 0x01FDD17Cu},
+                {0x8000033Cu, 0x000002FFu},
+                {0x10020001u, 0x000002FFu},
+                {0x8000033Cu, 0x400002FFu},
+                {0x8000033Cu, 0x000002FFu},
+            };
+            std::uint8_t *code = unit ? g_vu1_code : g_vu0_code;
+            std::uint8_t *data = unit ? g_vu1_mem : g_vu0_mem;
+            std::memset(code, 0, unit ? 16384 : 4096);
+            for (std::size_t i = 0; i < pairs.size(); ++i) {
+                std::memcpy(code + i * 8, &pairs[i][0], 4);
+                std::memcpy(code + i * 8 + 4, &pairs[i][1], 4);
+            }
+            vu::code_changed(unit);
+            std::memset(data, 0, unit ? 16384 : 4096);
+            Vu0Regs &r = vu::regs(unit);
+            std::memset(&r, 0, sizeof(r));
+            r.vf[0].w[3] = 0x3F800000u;
+            r.i = 0x3F800000u;
+
+            vu::run(unit, 0);
+
+            const bool taken = r.vi[2] == 0;
+            const bool ok = r.vi[1] == 1 && taken == !stall;
+            printf("  vi1=%u, branch %s (want %s) -> %s\n", r.vi[1], taken ? "taken" : "not taken", stall ? "not taken" : "taken", ok ? "PASS" : "FAIL");
+            if (!ok) failures++;
+        }
+    }
+
     printf("\n==================================================\n");
     printf("Total test failures: %d\n", failures);
     return failures ? 1 : 0;

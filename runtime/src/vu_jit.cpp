@@ -1933,6 +1933,13 @@ bool Translator::run(std::vector<std::uint8_t> &out) {
         bool hit = false;
         for (std::uint32_t p : preds[pc]) hit = hit || (vi_def_[p] && ((reads >> vi_def_[p]) & 1u));
         if (!hit) continue;
+        // A branch whose pair stalls reads its registers after the stall (vu_ops.hpp, waits_on_previous), as in vurecomp_gen.cpp.
+        bool stalls = plan_.stall[pc >> 3] > 0;
+        if (!stalls && !preds[pc].empty()) {
+            const VfUse cur = vf_use(word(pc), word(pc + 4));
+            stalls = std::all_of(preds[pc].begin(), preds[pc].end(), [&](std::uint32_t p) { return waits_on_previous(vf_use(word(p), word(p + 4)), cur); });
+        }
+        if (stalls) continue;
         const bool dynamic = case_of_.count(pc) != 0;
         delay_[pc] = dynamic ? 2 : 1;
         for (std::uint32_t p0 : preds[pc]) {

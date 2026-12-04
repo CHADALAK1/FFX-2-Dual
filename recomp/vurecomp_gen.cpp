@@ -763,6 +763,20 @@ std::string generate(const Program &p0, std::string &name, const std::vector<Pro
         bool hit = false;
         for (std::uint32_t q : preds[pc]) hit = hit || (def[q] > 0 && ((reads >> def[q]) & 1u));
         if (!hit) continue;
+        // A branch whose pair stalls reads its registers after the stall, so the write right before it counts (vu_ops.hpp,
+        // waits_on_previous). The plan knows the stall where it followed the paths here; where it did not (code reached through a
+        // jump it does not follow), a pair that waits for the one before it on every way in stalls anyway.
+        {
+            const std::size_t at = pc >> 3;
+            bool stalls = plan.tracked[at] ? std::all_of(plan.by_state[at].begin(), plan.by_state[at].end(), [](std::uint8_t s) { return s > 0; })
+                                           : plan.stall[at] > 0;
+            if (!stalls && !preds[pc].empty()) {
+                const ps2::vu::VfUse cur = ps2::vu::vf_use(lo, word(p.code, pc + 4));
+                stalls = std::all_of(preds[pc].begin(), preds[pc].end(),
+                                     [&](std::uint32_t q) { return ps2::vu::waits_on_previous(ps2::vu::vf_use(word(p.code, q), word(p.code, q + 4)), cur); });
+            }
+            if (stalls) continue;
+        }
         const bool dynamic = pc == (p.entry & kMask) || targets.count(pc) || !in.count((pc - 8u) & kMask);
         delay[pc] = dynamic ? 2 : 1;
         for (std::uint32_t q0 : preds[pc]) {
