@@ -14,7 +14,9 @@ import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
+import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
+import android.text.style.ForegroundColorSpan;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.SurfaceView;
@@ -144,6 +146,16 @@ final class FfxMenu extends FrameLayout {
     // three slots 0x90 apart from BATTLE_HP, in the order the game lists them; +0 HP, +0x18 MP. Who is in each slot: u16 character
     // numbers from BATTLE_WHO. Max HP and MP come from the character blocks.
     static final int BATTLE_WHO = 0x6763A8, BATTLE_HP = 0x6763BC, BATTLE_SLOT = 0x90, BATTLE_MP = 0x18, BATTLE_SLOTS = 3;
+    // The enemies (found 2026-12-04 from RAM dumps of battles on the S.S. Liki, in Besaid and on the Djose Highroad): the battle's
+    // characters are records ENEMY_SIZE apart, the party's first, then the aeons', then from the 21st the enemies, eight at most; a
+    // pointer to the first enemy is at ENEMY_PTR. In a record: +0x10 not 0 while it is in use, +0x200 the name (the Sensor line follows
+    // it), +0x240 max HP, +0x27C HP, then a byte each of the elements it absorbs, is immune to, halves and is weak to, from
+    // ENEMY_ELEMENTS (1 fire, 2 ice, 4 lightning, 8 water, 0x10 holy: the Yellow Element absorbs lightning, halves fire and ice and is
+    // weak to water; Ragora is weak to fire).
+    static final int ENEMY_PTR = 0x646364, ENEMY_SIZE = 0xC40, ENEMY_MAX = 8, ENEMY_USED = 0x10, ENEMY_NAME = 0x200, ENEMY_HP_MAX = 0x240,
+            ENEMY_HP = 0x27C, ENEMY_ELEMENTS = 0x286;
+    static final String[] ELEMENTS = {"Fire", "Ice", "Lightning", "Water", "Holy"};
+    static final String[] ELEMENT_KINDS = {"Absorbs", "Immune", "Half", "Weak"};  // in the order of the record's bytes
     // Overdrive: +0x28 of a slot is how much of its gauge bar is filled, in the game's pixels (155 = full: the OVERDRIVE tab shows
     // and Left on the command menu opens it, Right closes it). While that menu is open SUBMENU_KIND is 4 (and LIST_OPEN not 0); it
     // holds one entry (Swordplay for Tidus).
@@ -160,6 +172,11 @@ final class FfxMenu extends FrameLayout {
             RIM = Color.rgb(178, 184, 255), TEXT = Color.rgb(238, 242, 252), DIM = Color.rgb(160, 174, 210), GOLD = Color.rgb(240, 200, 96),
             HP_COL = Color.rgb(110, 214, 140), MP_COL = Color.rgb(110, 160, 245), OD_COL = Color.rgb(240, 150, 70), CMD_TOP = Color.rgb(96, 74, 178),
             CMD_BOTTOM = Color.rgb(44, 28, 112), KO_COL = Color.rgb(230, 100, 100);
+    // the enemy cards: a dark red panel, an orange HP bar; the elements in their own colours
+    static final int ENEMY_TOP = Color.rgb(98, 34, 52), ENEMY_BOTTOM = Color.rgb(36, 12, 26), ENEMY_RIM = Color.rgb(236, 150, 150),
+            ENEMY_HP_COL = Color.rgb(240, 130, 80);
+    static final int[] ELEMENT_COLS = {Color.rgb(255, 120, 80), Color.rgb(140, 220, 255), Color.rgb(250, 220, 90), Color.rgb(100, 160, 255),
+            Color.rgb(250, 248, 230)};
 
     interface Host {
         ExecutorService presses();       // where button presses for the game run, one after another
@@ -257,6 +274,9 @@ final class FfxMenu extends FrameLayout {
     private int activateSphere;  // the sphere the Activate button uses
     private int fieldTicks;           // how many refreshes in a row the field mark was seen
     private final BattleRow[] battleCards = new BattleRow[BATTLE_SLOTS];
+    private final LinearLayout enemyGrid;               // the battle page's enemy cards, in rows (refreshEnemies)
+    private final List<EnemyCard> enemyCards = new ArrayList<>();
+    private String enemyKey = "";
     final GridArt art;                // the game's portraits and Sphere Grid art, copied from its own screens
     private SurfaceView gameView;     // where the game's menu is drawn on this screen (for copying it)
 
@@ -540,6 +560,12 @@ final class FfxMenu extends FrameLayout {
             blp.setMargins(0, i == 0 ? 6 : 3, 0, 0);
             battleContent.addView(battleCards[i], blp);
         }
+        // the enemies: name, HP and what the elements do to them
+        enemyGrid = new LinearLayout(context);
+        enemyGrid.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams gridLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gridLp.setMargins(0, 8, 0, 0);
+        battleContent.addView(enemyGrid, gridLp);
         battleTitle = text("", 26, GOLD, true);
         battleTitle.setPadding(8, 8, 0, 8);
         battleContent.addView(battleTitle);
@@ -1001,6 +1027,77 @@ final class FfxMenu extends FrameLayout {
                 addView(col, lp);
             }
         }
+    }
+
+    /** An enemy on the battle page: name and HP over a bar, then what the elements do to it (smaller type three or four to a row). */
+    final class EnemyCard extends LinearLayout {
+        final TextView name, hp, elements;
+        final Bar hpBar;
+        private final boolean compact;
+        private int shown = -1;  // the element bytes shown, to rebuild the line only when they change
+
+        EnemyCard(Context c, boolean compact) {
+            super(c);
+            this.compact = compact;
+            setOrientation(VERTICAL);
+            setPadding(14, 2, 14, 4);
+            setBackground(panel(ENEMY_TOP, ENEMY_BOTTOM, ENEMY_RIM, 12));
+            LinearLayout top = new LinearLayout(c);
+            top.setOrientation(HORIZONTAL);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            name = text("", compact ? 16 : 19, TEXT, true);
+            name.setSingleLine(true);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            top.addView(name, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            hp = text("", compact ? 13 : 15, TEXT, false);
+            LayoutParams hlp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            hlp.setMargins(10, 0, 0, 0);
+            top.addView(hp, hlp);
+            addView(top);
+            hpBar = new Bar(c, ENEMY_HP_COL);
+            LayoutParams blp = new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 8);
+            blp.setMargins(0, 0, 0, 2);
+            addView(hpBar, blp);
+            // one line, the type shrinking to fit a long one (Weak, Half, Immune and Absorbs all at once, or three cards to a row)
+            elements = text("", 15, DIM, false);
+            elements.setMaxLines(1);
+            elements.setAutoSizeTextTypeUniformWithConfiguration(8, compact ? 13 : 15, 1, TypedValue.COMPLEX_UNIT_SP);
+            addView(elements, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, compact ? 18 : 21, c.getResources().getDisplayMetrics()))));
+        }
+
+        void set(String n, int hpNow, int hpMax, byte[] rec) {
+            name.setText(n);
+            hp.setText(compact ? String.valueOf(hpNow) : "HP " + hpNow + "/" + hpMax);  // a narrow card: the name first, the bar says the rest
+            hpBar.set(hpNow / (float) hpMax);
+            final int at = ENEMY_ELEMENTS - ENEMY_NAME;
+            final int bytes = u32(rec, at);
+            if (bytes == shown) return;
+            shown = bytes;
+            elements.setText(elementLine(rec, at));
+        }
+    }
+
+    /** What the elements do to an enemy, weak first: "Weak Water  Half Fire Ice  Absorbs Lightning", each element in its colour. */
+    static CharSequence elementLine(byte[] rec, int at) {
+        final SpannableStringBuilder s = new SpannableStringBuilder();
+        for (int k : new int[]{3, 2, 1, 0}) {
+            final int bits = rec[at + k] & 0x1F;
+            if (bits == 0) continue;
+            if (s.length() > 0) s.append("  ");
+            int from = s.length();
+            s.append(ELEMENT_KINDS[k]);
+            s.setSpan(new ForegroundColorSpan(k == 3 ? GOLD : DIM), from, s.length(), 0);
+            for (int e = 0; e < ELEMENTS.length; ++e) {
+                if ((bits >> e & 1) == 0) continue;
+                s.append(' ');
+                from = s.length();
+                s.append(ELEMENTS[e]);
+                s.setSpan(new ForegroundColorSpan(ELEMENT_COLS[e]), from, s.length(), 0);
+            }
+        }
+        if (s.length() == 0) s.append("No elemental weak points");
+        return s;
     }
 
     // ------------------------------------------------------------------------------------------------ the game's memory
@@ -2285,6 +2382,12 @@ final class FfxMenu extends FrameLayout {
         battleTitle.setText(ready ? who + "'s turn" : odMenu ? "Overdrive: tap it above" : battleView == VIEW_LIST ? "Tap a name above"
                 : battleView == VIEW_TARGET ? "Choose a target: \u25C0 \u25B6, then Confirm" : "Waiting...");
         battleTitle.setTextColor(ready || battleView == VIEW_LIST || battleView == VIEW_TARGET ? GOLD : DIM);
+        // while the help line shows (no list or target window in its place) it says whose turn it is, which leaves the commands the
+        // title's room
+        final boolean helpShown = battleView == VIEW_COMMANDS || battleView == VIEW_WAIT;
+        battleTitle.setVisibility(helpShown ? View.GONE : View.VISIBLE);
+        // (not "the next turn": the targeting flag is not 1 in every battle, so a target being chosen can look like this too)
+        if (helpShown) help.setText(ready ? who + "'s turn. Tap a command." : "Waiting...");
         battleCommands.removeAllViews();
         if (odMenu) battleCommands.addView(battleButton("▶  Back to commands", RIM, DualActivity.RIGHT),
                 new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 110));
@@ -2297,6 +2400,7 @@ final class FfxMenu extends FrameLayout {
             for (int c = 0; c < 2; ++c) {
                 final int index = i + c;
                 TextView b = text(index < ids.size() ? battleCommand(ids.get(index)) : "", 22, ready ? TEXT : DIM, true);
+                fitText(b);
                 b.setGravity(Gravity.CENTER_VERTICAL);
                 b.setPadding(28, 0, 12, 0);
                 if (index < ids.size()) {
@@ -2311,6 +2415,12 @@ final class FfxMenu extends FrameLayout {
         }
     }
 
+    /** A battle button's label shrinks to fit when the rows are short (many enemies, and Overdrive, leave the commands less room). */
+    private static void fitText(TextView b) {
+        b.setMaxLines(1);
+        b.setAutoSizeTextTypeUniformWithConfiguration(12, 22, 1, TypedValue.COMPLEX_UNIT_SP);
+    }
+
     /** Whether the gauge of the character whose turn it is is full (its slot's bar is filled to the end). */
     private boolean overdriveFull(int turn) {
         final byte[] who = read(BATTLE_WHO, 2 * BATTLE_SLOTS);
@@ -2322,6 +2432,7 @@ final class FfxMenu extends FrameLayout {
     /** A wide button on the battle panel that presses one button in the game (Overdrive: Left; back from it: Right). */
     private TextView battleButton(String label, int rim, final int button) {
         TextView b = text(label, 22, rim == GOLD ? GOLD : TEXT, true);
+        fitText(b);
         b.setGravity(Gravity.CENTER_VERTICAL);
         b.setPadding(28, 0, 12, 0);
         b.setBackground(panel(CMD_TOP, CMD_BOTTOM, rim, 14));
@@ -2362,6 +2473,63 @@ final class FfxMenu extends FrameLayout {
             c.mp.setText("MP " + mp + "/" + mpMax);
             c.hpBar.set(hpMax > 0 ? Math.min(1f, hp / (float) hpMax) : 0);
             c.mpBar.set(mpMax > 0 ? Math.min(1f, mp / (float) mpMax) : 0);
+        }
+    }
+
+    /**
+     * The enemies still standing, a card each in two rows at most (one alone across, two to a row up to four, then three or four
+     * smaller ones), so the commands keep their room: rebuilt when who is there changes, HP every refresh.
+     */
+    private void refreshEnemies() {
+        final int at = DualActivity.peek1(ENEMY_PTR, 4);
+        final List<byte[]> recs = new ArrayList<>();
+        final List<String> names = new ArrayList<>();
+        final StringBuilder key = new StringBuilder();
+        if (at >= 0x100000 && at <= 0x2000000 - ENEMY_MAX * ENEMY_SIZE) {
+            for (int i = 0; i < ENEMY_MAX; ++i) {
+                final int r = at + i * ENEMY_SIZE;
+                if (DualActivity.peek1(r + ENEMY_USED, 1) == 0) continue;
+                final byte[] b = read(r + ENEMY_NAME, ENEMY_ELEMENTS + 4 - ENEMY_NAME);
+                final int hpMax = u32(b, ENEMY_HP_MAX - ENEMY_NAME), hp = u32(b, ENEMY_HP - ENEMY_NAME);
+                final String n = text(b, 0, 0x20);
+                if (n.isEmpty() || hpMax <= 0 || hp <= 0 || hp > hpMax) continue;  // empty, defeated, or not a record
+                recs.add(b);
+                names.add(n);
+                key.append(i).append(n).append(',');
+            }
+        }
+        if (!key.toString().equals(enemyKey)) {
+            enemyKey = key.toString();
+            enemyGrid.removeAllViews();
+            enemyCards.clear();
+            final int columns = recs.size() <= 1 ? 1 : recs.size() <= 4 ? 2 : (recs.size() + 1) / 2;
+            LinearLayout row = null;
+            for (int i = 0; i < recs.size(); ++i) {
+                if (i % columns == 0) {
+                    row = new LinearLayout(getContext());
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    rlp.setMargins(0, i == 0 ? 0 : 6, 0, 0);
+                    enemyGrid.addView(row, rlp);
+                }
+                EnemyCard c = new EnemyCard(getContext(), columns > 2);
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                clp.setMargins(i % columns == 0 ? 0 : 6, 0, 0, 0);
+                row.addView(c, clp);
+                enemyCards.add(c);
+            }
+            // the last row's empty places keep the cards their width: Space, which is 0 tall (the cards are all the same height
+            // anyway: one line each of name, bar and elements). Not match_parent: in a row of wrap_content height a plain View
+            // takes all the height there is, and match_parent cards beside a fixed-height view come out about 2 px tall.
+            for (int k = recs.size() % columns; k > 0 && k < columns; ++k) {
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, 0, 1f);
+                slp.setMargins(6, 0, 0, 0);
+                row.addView(new android.widget.Space(getContext()), slp);
+            }
+        }
+        for (int i = 0; i < enemyCards.size(); ++i) {
+            final byte[] b = recs.get(i);
+            enemyCards.get(i).set(names.get(i), u32(b, ENEMY_HP - ENEMY_NAME), u32(b, ENEMY_HP_MAX - ENEMY_NAME), b);
         }
     }
 
@@ -2905,7 +3073,10 @@ final class FfxMenu extends FrameLayout {
         if (bz != null && page == PAGE_BLITZ) refreshBlitz(bz);
         // the party: all seven blocks in one read
         byte[] chars = read(CHAR_BASE, CHAR_SIZE * NAMES.length);
-        if (battle) refreshBattleParty(chars);
+        if (battle) {
+            refreshBattleParty(chars);
+            refreshEnemies();
+        }
         for (int i = 0; i < NAMES.length; ++i) {
             int o = i * CHAR_SIZE;
             boolean joined = (chars[o + JOINED] & 0xFF) == 0x11;
