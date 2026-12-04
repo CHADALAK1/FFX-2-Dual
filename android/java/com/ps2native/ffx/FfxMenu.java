@@ -15,6 +15,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.SurfaceView;
 import android.view.View;
@@ -776,10 +777,46 @@ final class FfxMenu extends FrameLayout {
             mp = text("", 17, TEXT, false);
             mpBar = new Bar(c, MP_COL);
             right.addView(hp);
-            right.addView(hpBar, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 10));
-            right.addView(mp);
-            right.addView(mpBar, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 10));
+            right.addView(hpBar, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, BAR_PX));
+            LayoutParams mlp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            mlp.setMargins(0, GAP_PX, 0, 0);
+            right.addView(mp, mlp);
+            right.addView(mpBar, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, BAR_PX));
             addView(right, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+            for (TextView t : new TextView[]{name, level, hp, mp}) t.setIncludeFontPadding(false);
+        }
+
+        private static final float NAME_SP = 21, LEVEL_SP = 13, NUMBER_SP = 17;
+        private static final int BAR_PX = 10, GAP_PX = 4, OD_PX = 6 + 8;
+
+        @Override
+        protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+            super.onSizeChanged(w, h, oldW, oldH);
+            if (h != oldH) post(this::fit);
+        }
+
+        /**
+         * The text as large as the card's height allows, at most its usual size: with the whole party the cards are short, and HP and
+         * MP over their bars (on the right) or the name, S.LV and Overdrive bar (on the left) would be cut off at the bottom.
+         */
+        private void fit() {
+            final float inner = getHeight() - getPaddingTop() - getPaddingBottom();
+            if (inner <= 0) return;
+            final android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+            final float numbers = 2 * lineFor(hp, NUMBER_SP, dm), left = lineFor(name, NAME_SP, dm) + lineFor(level, LEVEL_SP, dm);
+            final float k = Math.min(1f, Math.min((inner - 2 * BAR_PX - GAP_PX) / numbers, (inner - OD_PX) / left));
+            name.setTextSize(NAME_SP * k);
+            level.setTextSize(LEVEL_SP * k);
+            hp.setTextSize(NUMBER_SP * k);
+            mp.setTextSize(NUMBER_SP * k);
+        }
+
+        /** The height of one line of `t` at `sp`, in pixels (no font padding). */
+        private float lineFor(TextView t, float sp, android.util.DisplayMetrics dm) {
+            Paint p = new Paint(t.getPaint());
+            p.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, dm));
+            Paint.FontMetrics m = p.getFontMetrics();
+            return m.descent - m.ascent;
         }
     }
 
@@ -2268,12 +2305,15 @@ final class FfxMenu extends FrameLayout {
             final int who = i;
             TextView tab = text(NAMES[i], 18, i == statusChar ? INK : TEXT, true);
             tab.setGravity(Gravity.CENTER);
+            // one line, the name made smaller until it fits (seven tabs with portraits: about 160 px each)
+            tab.setMaxLines(1);
+            tab.setAutoSizeTextTypeUniformWithConfiguration(11, 18, 1, TypedValue.COMPLEX_UNIT_SP);
             if (art.portraits[i] != null) {
-                BitmapDrawable d = new BitmapDrawable(getResources(), face(art.portraits[i], 50));
-                d.setBounds(0, 0, 50, 50);
+                BitmapDrawable d = new BitmapDrawable(getResources(), face(art.portraits[i], 44));
+                d.setBounds(0, 0, 44, 44);
                 tab.setCompoundDrawables(d, null, null, null);
-                tab.setCompoundDrawablePadding(6);
-                tab.setPadding(12, 0, 8, 0);
+                tab.setCompoundDrawablePadding(4);
+                tab.setPadding(8, 0, 6, 0);
                 if (i == statusChar) tab.setShadowLayer(0, 0, 0, 0);
             }
             tab.setBackground(i == statusChar ? panel(GOLD, Color.rgb(200, 150, 60), GOLD, 12) : panel(CMD_TOP, CMD_BOTTOM, RIM, 12));
