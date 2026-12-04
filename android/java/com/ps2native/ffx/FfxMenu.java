@@ -118,13 +118,20 @@ final class FfxMenu extends FrameLayout {
     static final int BATTLE_READY = 0x3217D1, BATTLE_TURN = 0x3217D8, BATTLE_CURSOR = 0x3217DE, BATTLE_LIST = 0x3217F0;
     static final int PAGE_BATTLE = 100;
     // the submenu (a Skill or Magic list, then the target): a block 0x100 after the command block; +0xC0 is not 0 while a list is
-    // open (0x10 for Skill, 0x13 for Blk Magic; 0 when choosing a target and after a battle), +0xDC the first entry shown, +0xDE the cursor (an entry number; two entries a row)
+    // open (the list: 0x01 Overdrive, 0x10 Kimahri's Skill, 0x13 Blk Magic, 0x02 Auron's Skill, 0x14 Item; it stays so while that
+    // entry's target is chosen and back at the commands, until Attack or the action; 0 after a battle), +0xDC the first entry shown,
+    // +0xDE the cursor (an entry number; two entries a row)
     static final int LIST_OPEN = 0x3218C0, LIST_FIRST = 0x3218DC, LIST_CURSOR = 0x3218DE;
-    // 1 while a target is being chosen (after Attack or after a list entry; also for a moment as the action starts), else 0
-    static final int TARGETING = 0x3217BC;
+    // The camera the battle last asked for: the first entry of the battle camera's request queue (16 entries of u16 {kind, actor,
+    // frames, camera} from 0x645690, the count at 0x645688 back to 0 once taken). The battle menu asks for camera 25 while a target
+    // is chosen (0x1C82D0, from the menu at 0x21C340, for Attack, a list entry or an item; 132 when going back), and the action's
+    // own cameras replace it as soon as it starts. 25 in every target dump (Kilika, Djose Highroad, Sin) and in none of about 90
+    // others (commands, lists, actions and enemy turns sampled every 400 ms). 0x3217BC, used before, stayed 0 while targeting in Sin
+    // and was 1 through actions in Kilika.
+    static final int CAMERA = 0x645696, CAMERA_TARGET = 25;
     // on the field: 2 on the field and in its menus, 0 in a battle (every RAM dump so far, about 110: Besaid, the S.S. Winno and
-    // Kilika; commands, lists, targets and actions in battle; the field, the menu and right after a battle). The targeting flag
-    // stays 1 after a battle that ended while targeting, so this is what ends the panel.
+    // Kilika; commands, lists, targets and actions in battle; the field, the menu and right after a battle). The battle's own blocks
+    // are not cleared after a battle (the last camera can stay the target one), so this is what ends the panel.
     static final int ON_FIELD = 0x310774;
     // The field's state word (record 0 of the engine's, which the event scripts' native functions change): bit 1 is on while the
     // player has control (the scripts' functions 005D and 005E, enable and disable player control, set and clear it, so it is off
@@ -157,9 +164,12 @@ final class FfxMenu extends FrameLayout {
     static final String[] ELEMENTS = {"Fire", "Ice", "Lightning", "Water", "Holy"};
     static final String[] ELEMENT_KINDS = {"Absorbs", "Immune", "Half", "Weak"};  // in the order of the record's bytes
     // Overdrive: +0x28 of a slot is how much of its gauge bar is filled, in the game's pixels (155 = full: the OVERDRIVE tab shows
-    // and Left on the command menu opens it, Right closes it). While that menu is open SUBMENU_KIND is 4 (and LIST_OPEN not 0); it
-    // holds one entry (Swordplay for Tidus).
-    static final int OD_BAR = 0x28, OD_BAR_FULL = 155, SUBMENU_KIND = 0x32189D, SUBMENU_OVERDRIVE = 4;
+    // and Left on the command menu opens it, Right closes it). It is a list of LIST_OPEN kind 1 (Tidus's in Kilika, Auron's in Sin)
+    // holding one entry (Swordplay, Bushido).
+    static final int OD_BAR = 0x28, OD_BAR_FULL = 155, LIST_OVERDRIVE = 1;
+    // 4 while a list window shows (every list and the Overdrive one; also from Attack on, where LIST_OPEN is 0), 0 once its entry is
+    // taken: while the target is chosen and through the action, when LIST_OPEN still holds the list's kind
+    static final int LIST_SHOWN = 0x32189D, LIST_SHOWN_ON = 4;
     // where the game draws them, in parts of its picture: the list window (two columns, three rows) and the help line
     static final float[] LIST_WINDOW = {0.0f, 0.80f, 0.73f, 0.18f}, HELP_LINE = {0.0f, 0.0f, 1.0f, 0.095f};
     static final float LIST_ROW0 = 0.841f, LIST_ROW_STEP = 0.048f, LIST_COLUMN_SPLIT = 0.40f;
@@ -2337,7 +2347,7 @@ final class FfxMenu extends FrameLayout {
         host.presses().execute(() -> {
             try {
                 if (DualActivity.peek1(LIST_OPEN, 1) == 0) return;
-                if (DualActivity.peek1(SUBMENU_KIND, 1) == SUBMENU_OVERDRIVE) {  // one entry: take it
+                if (DualActivity.peek1(LIST_OPEN, 1) == LIST_OVERDRIVE) {  // one entry: take it
                     DualActivity.press(DualActivity.CROSS);
                     return;
                 }
@@ -2358,16 +2368,21 @@ final class FfxMenu extends FrameLayout {
         });
     }
 
+    /** Whether a target is being chosen (the battle's last camera is the target one; see CAMERA). */
+    private static boolean choosingTarget() {
+        return DualActivity.peek1(CAMERA, 2) == CAMERA_TARGET;
+    }
+
     /** The active character's commands as buttons; rebuilt when the turn, the list or the ready state changes. */
     private void refreshBattle(int listAt) {
         loadBattleNames();
         final boolean ready = DualActivity.peek1(BATTLE_READY, 1) == 4;
         final int turn = DualActivity.peek1(BATTLE_TURN, 1);
-        final boolean listOpen = !ready && DualActivity.peek1(LIST_OPEN, 1) != 0;
-        final boolean targeting = !ready && DualActivity.peek1(TARGETING, 1) == 1;
+        final boolean listOpen = !ready && DualActivity.peek1(LIST_OPEN, 1) != 0 && DualActivity.peek1(LIST_SHOWN, 1) == LIST_SHOWN_ON;
+        final boolean targeting = !ready && choosingTarget();
         setBattleView(ready ? VIEW_COMMANDS : targeting ? VIEW_TARGET : listOpen ? VIEW_LIST : VIEW_WAIT);
         final boolean odReady = ready && overdriveFull(turn);
-        final boolean odMenu = listOpen && !targeting && DualActivity.peek1(SUBMENU_KIND, 1) == SUBMENU_OVERDRIVE;
+        final boolean odMenu = listOpen && !targeting && DualActivity.peek1(LIST_OPEN, 1) == LIST_OVERDRIVE;
         byte[] raw = read(listAt, 32);
         final List<Integer> ids = new ArrayList<>();
         for (int i = 0; i < 16; ++i) {
@@ -2386,7 +2401,7 @@ final class FfxMenu extends FrameLayout {
         // title's room
         final boolean helpShown = battleView == VIEW_COMMANDS || battleView == VIEW_WAIT;
         battleTitle.setVisibility(helpShown ? View.GONE : View.VISIBLE);
-        // (not "the next turn": the targeting flag is not 1 in every battle, so a target being chosen can look like this too)
+        // (not "the next turn": a battle that turns the target camera off would choose its targets with this showing)
         if (helpShown) help.setText(ready ? who + "'s turn. Tap a command." : "Waiting...");
         battleCommands.removeAllViews();
         if (odMenu) battleCommands.addView(battleButton("▶  Back to commands", RIM, DualActivity.RIGHT),
@@ -3036,12 +3051,14 @@ final class FfxMenu extends FrameLayout {
         final int listAt = DualActivity.peek1(BATTLE_LIST, 4) & 0x1FFFFFFF;
         final int prompt = DualActivity.peek1(BATTLE_READY, 1);
         if (prompt == 4 && listAt != 0 && listAt < 0x2000000) lastPromptTick = ticks;
-        // an open list (Skill, Magic) keeps a battle that is already showing going, however long it stays open: the prompt flag is 0
-        // meanwhile. The list flag is 0 after a battle, so it never starts one by itself.
-        else if (prompt == 0 && lastPromptTick >= 0 && (DualActivity.peek1(LIST_OPEN, 1) != 0 || DualActivity.peek1(TARGETING, 1) == 1))
+        // a battle that is already showing goes on while the game is in one (the field state's battle bit), an open list or a target
+        // being chosen, however long: the prompt flag is 0 meanwhile, and long actions (summons, overdrives) go without a prompt for
+        // more than the 15 s. None of these starts a battle by itself.
+        else if (prompt == 0 && lastPromptTick >= 0 && ((DualActivity.peek1(FIELD_STATE, 4) & FIELD_BATTLE) != 0
+                || DualActivity.peek1(LIST_OPEN, 1) != 0 || choosingTarget()))
             lastPromptTick = ticks;
-        // back on the field (half a second of it, in case it blinks during a change of scene): the targeting flag can stay 1 after
-        // a battle, so the field's own mark ends the panel
+        // back on the field (half a second of it, in case it blinks during a change of scene): the list and camera marks can stay
+        // after a battle, so the field's own mark ends the panel
         if (DualActivity.peek1(ON_FIELD, 1) != 0) {
             if (++fieldTicks >= 5) lastPromptTick = -1;
         } else fieldTicks = 0;
