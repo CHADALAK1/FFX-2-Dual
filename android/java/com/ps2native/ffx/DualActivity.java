@@ -529,6 +529,8 @@ public class DualActivity extends SDLActivity {
             if (menuOpen) return false;
             // the airship's destination menu takes the player's control away too, but it has its own page here
             if (Airship.block() >= 0) return false;
+            // so does a blitzball match, which has its page here too
+            if (Blitz.block() >= 0) return false;
             return now - filmSeen < FILM_MS || (waitsSince >= 0 && now - waitsSince >= CUTSCENE_MS);
         }
 

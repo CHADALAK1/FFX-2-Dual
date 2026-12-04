@@ -212,6 +212,14 @@ final class FfxMenu extends FrameLayout {
     private static final String AIRSHIP_FILE = "airship_list.txt";  // the last list the game built, in the files folder
     private int airshipRow = -1, airshipDepth = -1, airshipTop = -1;
     private boolean airshipOpen, airshipBusy;
+    // the blitzball page: shown while a match is on (Blitz.java)
+    static final int PAGE_BLITZ = 103;
+    private final LinearLayout blitzPage;
+    private final BlitzPool blitzPool;
+    private final TextView blitzScore, blitzTime, blitzWho, blitzWhat, blitzHp, blitzStats, blitzShot, blitzNearTitle;
+    private final TextView[] blitzNear = new TextView[4];
+    private int blitzPick = -1, blitzGone;
+    private boolean blitzOpen;
     private final LinearLayout column, helpBar;
     private View cropWindow;              // see-through: the game's own window shows there (set_second_crop)
     private LinearLayout battleContent;
@@ -587,6 +595,51 @@ final class FfxMenu extends FrameLayout {
         search.setOnClickListener(tick(v -> airshipPress(() -> Airship.open(Airship.TOP_SEARCH))));
         airshipPage.addView(airshipBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         body.addView(airshipPage);
+
+        // the blitzball page: the pool from above, beside the score, the clock and the numbers of the player with the ball
+        blitzPage = page("Blitzball");
+        LinearLayout blitzBody = new LinearLayout(context);
+        blitzBody.setOrientation(LinearLayout.HORIZONTAL);
+        blitzPool = new BlitzPool(context);
+        blitzPool.setOnPick(i -> blitzPick = i == blitzPick ? -1 : i);
+        blitzBody.addView(blitzPool, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.25f));
+        LinearLayout blitzSide = new LinearLayout(context);
+        blitzSide.setOrientation(LinearLayout.VERTICAL);
+        blitzSide.setBackground(panel(INK, Color.rgb(26, 30, 46), RIM, 14));
+        blitzSide.setPadding(22, 14, 18, 14);
+        blitzScore = text("", 21, GOLD, true);
+        blitzScore.setSingleLine(true);
+        blitzScore.setEllipsize(TextUtils.TruncateAt.END);
+        blitzTime = text("", 16, DIM, false);
+        blitzWho = text("", 20, TEXT, true);
+        blitzWhat = text("", 15, GOLD, false);
+        blitzHp = text("", 17, TEXT, false);
+        blitzStats = text("", 17, TEXT, false);
+        blitzShot = text("", 15, DIM, false);
+        blitzNearTitle = text("", 15, DIM, false);
+        blitzWho.setSingleLine(true);
+        blitzWho.setEllipsize(TextUtils.TruncateAt.END);
+        blitzSide.addView(blitzScore);
+        blitzSide.addView(blitzTime);
+        blitzSide.addView(new View(context), new LinearLayout.LayoutParams(1, 22));
+        blitzSide.addView(blitzWho);
+        blitzSide.addView(blitzWhat);
+        blitzSide.addView(blitzHp);
+        blitzSide.addView(blitzStats);
+        blitzSide.addView(blitzShot);
+        blitzSide.addView(new View(context), new LinearLayout.LayoutParams(1, 18));
+        blitzSide.addView(blitzNearTitle);
+        for (int i = 0; i < blitzNear.length; ++i) {
+            blitzNear[i] = text("", 15, TEXT, false);
+            blitzNear[i].setSingleLine(true);
+            blitzNear[i].setEllipsize(TextUtils.TruncateAt.END);
+            blitzSide.addView(blitzNear[i]);
+        }
+        LinearLayout.LayoutParams bslp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        bslp.setMargins(12, 0, 0, 0);
+        blitzBody.addView(blitzSide, bslp);
+        blitzPage.addView(blitzBody, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        body.addView(blitzPage);
 
         // the footer: play time and gil
         LinearLayout footer = new LinearLayout(context);
@@ -2267,6 +2320,8 @@ final class FfxMenu extends FrameLayout {
         battlePage.setVisibility(which == PAGE_BATTLE ? View.VISIBLE : View.GONE);
         airshipPage.setVisibility(which == PAGE_AIRSHIP ? View.VISIBLE : View.GONE);
         if (which == PAGE_AIRSHIP) airshipDepth = -1;  // the help line and list again
+        blitzPage.setVisibility(which == PAGE_BLITZ ? View.VISIBLE : View.GONE);
+        if (which == PAGE_BLITZ) blitzPick = -1;
         if (which != PAGE_BATTLE) setBattleView(VIEW_COMMANDS);
         battleKey = "";
         lastEquip = lastAbility = lastOverdrive = lastAeon = lastFormation = lastConfig = "";
@@ -2277,6 +2332,7 @@ final class FfxMenu extends FrameLayout {
         help.setText(which == CMD_ITEM ? "Tap an item, then who to use it on." : which == CMD_STATUS || which == CMD_EQUIP || which == CMD_ABILITY ? "Tap a name to see that character."
                 : which == PAGE_BATTLE ? "Tap a command. The pad moves through lists and targets on the main screen."
                 : which == PAGE_SPHERE ? "Drag to move, pinch or double tap to zoom, tap a node to see it."
+                : which == PAGE_BLITZ ? "Tap a player to see their numbers; tap them again to follow the ball."
                 : which == CMD_OVERDRIVE ? "Tap a learned mode to use it."
                 : which == CMD_AEONS ? "Tap an aeon to see it, or an ability to read about it."
                 : which == CMD_FORMATION ? "Tap two party members to swap them. The first three fight."
@@ -2749,6 +2805,17 @@ final class FfxMenu extends FrameLayout {
             else if (page == PAGE_AIRSHIP) show(0);
         }
         if (air != null && page == PAGE_AIRSHIP) refreshAirship(air);
+        // a blitzball match: its page comes up as the match starts, and goes a second after it ends (not on a blink between scenes)
+        final Blitz.State bz = battle || air != null ? null : Blitz.read();
+        blitzGone = bz != null ? 0 : blitzGone + 1;
+        if (bz != null && !blitzOpen) {
+            blitzOpen = true;
+            show(PAGE_BLITZ);
+        } else if (bz == null && blitzOpen && blitzGone >= 10) {
+            blitzOpen = false;
+            if (page == PAGE_BLITZ) show(0);
+        }
+        if (bz != null && page == PAGE_BLITZ) refreshBlitz(bz);
         // the party: all seven blocks in one read
         byte[] chars = read(CHAR_BASE, CHAR_SIZE * NAMES.length);
         if (battle) refreshBattleParty(chars);
@@ -2796,6 +2863,54 @@ final class FfxMenu extends FrameLayout {
             sphereGrid.refreshLive();
             sphereNote.setVisibility(sphereGrid.hasLayout() ? View.GONE : View.VISIBLE);
         }
+    }
+
+    // ------------------------------------------------------------------------------------------------ the blitzball page
+
+    /** The pool, the score and clock, and the numbers of the player picked (or the one with the ball) against the other team's. */
+    private void refreshBlitz(Blitz.State s) {
+        final int f = blitzPick >= 0 ? blitzPick : s.holder >= 0 ? s.holder : s.lastHolder;
+        blitzPool.set(s, f);
+        blitzScore.setText(s.ourName + " " + s.ourScore + " - " + s.theirScore + " " + s.theirName);
+        blitzTime.setText(String.format(java.util.Locale.US, "Time %d:%02d of %d:%02d", s.clock / 60, s.clock % 60, s.half / 60, s.half % 60));
+        if (f < 0) {
+            blitzWho.setText("Loose ball");
+            blitzWho.setTextColor(TEXT);
+            blitzWhat.setText("");
+            blitzHp.setText("");
+            blitzStats.setText("");
+            blitzShot.setText("");
+            blitzWhat.setVisibility(View.GONE);
+            blitzShot.setVisibility(View.GONE);
+            blitzNearTitle.setText("");
+            for (TextView t : blitzNear) t.setText("");
+            return;
+        }
+        final Blitz.Player p = s.players[f];
+        blitzWho.setText(p.name + "  " + p.positionName());
+        blitzWho.setTextColor(p.ours ? BlitzPool.OURS : BlitzPool.THEIRS);
+        blitzWhat.setText(f == s.holder ? "Has the ball" : s.holder < 0 && f == s.lastHolder ? "Passed or shot the ball" : "");
+        blitzHp.setText("HP " + p.hp + " / " + p.hpMax + "      SP " + p.sp);
+        blitzStats.setText("EN " + p.en + "    AT " + p.at + "    PA " + p.pa + "\nBL " + p.bl + "    SH " + p.sh + "    CA " + p.ca);
+        final Blitz.Player keeper = s.keeper(!p.ours);
+        blitzShot.setText(keeper == null || p.keeper() ? "" : "Shot: SH " + p.sh + " vs " + keeper.name + " CA " + keeper.ca);
+        // no gaps where a line has nothing to say
+        blitzWhat.setVisibility(blitzWhat.getText().length() > 0 ? View.VISIBLE : View.GONE);
+        blitzShot.setVisibility(blitzShot.getText().length() > 0 ? View.VISIBLE : View.GONE);
+        // the other team's field players, nearest first: bright when close enough to reach this one
+        Integer[] order = new Integer[s.players.length];
+        for (int i = 0; i < order.length; ++i) order[i] = i;
+        java.util.Arrays.sort(order, (a, b) -> Float.compare(p.distance(s.players[a]), p.distance(s.players[b])));
+        blitzNearTitle.setText("Nearest " + (p.ours ? s.theirName : s.ourName));
+        int row = 0;
+        for (int i : order) {
+            final Blitz.Player o = s.players[i];
+            if (o.ours == p.ours || o.keeper() || row >= blitzNear.length) continue;
+            blitzNear[row].setText(o.name + " " + o.positionName() + "   AT " + o.at + "  BL " + o.bl + "  HP " + o.hp);
+            blitzNear[row].setTextColor(p.distance(o) < 360 ? TEXT : DIM);
+            ++row;
+        }
+        for (; row < blitzNear.length; ++row) blitzNear[row].setText("");
     }
 
     // ------------------------------------------------------------------------------------------------ the airship page
