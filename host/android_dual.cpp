@@ -10,6 +10,7 @@
 
 #include "ps2/memory.hpp"
 #include "ps2/system.hpp"
+#include "ps2/video.hpp"
 #include "window.hpp"
 
 #include <android/log.h>
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <vector>
 
 namespace {
 
@@ -166,6 +168,36 @@ JNIEXPORT jlong JNICALL Java_com_ps2native_ffx_DualActivity_nativeGuestResult(JN
 
 // Off: the game's menu stays on the main screen even when the rule says it is open.
 JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeRouteMenu(JNIEnv *, jclass, jboolean on) { g_route_enabled.store(on == JNI_TRUE); }
+
+// Widescreen. path: widescreen.txt in the app's folder, patches in the --patches format (place address bytes value, hex) that make the
+// game draw 16:9; the build translates a widescreen patch's instructions both ways behind a switch word one of the lines writes
+// (games/<name>/toggles.txt, eerecomp --toggles), so no patch is part of the app. On: the lines are written every vertical blank and the
+// main screen shows the picture 16:9; off: the game's own values come back. False when the file is missing or has no lines.
+JNIEXPORT jboolean JNICALL Java_com_ps2native_ffx_DualActivity_nativeWidescreen(JNIEnv *env, jclass, jstring path, jboolean on) {
+    static std::mutex mutex;
+    static bool loaded = false;
+    std::lock_guard lock(mutex);
+    if (!loaded) {
+        const char *chars = env->GetStringUTFChars(path, nullptr);
+        std::vector<ps2::Patch> patches;
+        const bool read = chars && ps2::read_patches(chars, patches);
+        if (chars) env->ReleaseStringUTFChars(path, chars);
+        if (!read || patches.empty()) return JNI_FALSE;
+        __android_log_print(ANDROID_LOG_INFO, "ps2run", "widescreen: %zu patch lines", patches.size());
+        ps2::set_live_patches(std::move(patches));
+        loaded = true;
+    }
+    ps2::switch_live_patches(on == JNI_TRUE);
+    ps2::g_options.widescreen = on == JNI_TRUE;
+    return JNI_TRUE;
+}
+
+// The inner resolution, 1 to 4 times the console's: set > 0 asks for it (the GPU takes it at its next picture, and the window code
+// writes it to keys.ini for the next start); the one asked for last comes back.
+JNIEXPORT jint JNICALL Java_com_ps2native_ffx_DualActivity_nativeVideoScale(JNIEnv *, jclass, jint set) {
+    if (set >= 1 && set <= 4) ps2::set_video_scale(static_cast<std::uint32_t>(set));
+    return static_cast<jint>(ps2::video_scale());
+}
 
 // The video decoder's count of pictures since the start (ps2::film_decodes): while it goes up a film is playing.
 JNIEXPORT jlong JNICALL Java_com_ps2native_ffx_DualActivity_nativeFilmDecodes(JNIEnv *, jclass) { return static_cast<jlong>(ps2::film_decodes()); }

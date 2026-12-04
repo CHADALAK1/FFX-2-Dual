@@ -252,6 +252,8 @@ void time_frames() {
     }
 }
 
+void apply_live_patches();  // set_live_patches, below
+
 void apply_patches(bool boot) {
     for (const Patch &p : g_options.patches) {
         if (boot ? p.place == 1 : p.place == 0) continue;
@@ -408,6 +410,7 @@ void vblank() {
     latch_pads();
     quick::frame_check();
     apply_patches(false);
+    apply_live_patches();
     track_words();
     ee::live::frame_tick();   // code windows that settled are translated in the background, finished libraries come in here (docs/gvz.md)
     path1_vblank_fence();
@@ -1157,16 +1160,75 @@ bool parse_press(const std::string &spec, Press &press) {
     return true;
 }
 
-bool load_patches(const std::string &path) {
+bool read_patches(const std::string &path, std::vector<Patch> &out) {
     std::FILE *f = os::open(path, "r");
     if (!f) return false;
     unsigned place = 0, bytes = 0;
     unsigned long address = 0;
     unsigned long long value = 0;
     while (std::fscanf(f, "%u %lx %u %llx", &place, &address, &bytes, &value) == 4)
-        g_options.patches.push_back({static_cast<std::uint8_t>(place), static_cast<std::uint8_t>(bytes), static_cast<std::uint32_t>(address), value});
+        out.push_back({static_cast<std::uint8_t>(place), static_cast<std::uint8_t>(bytes), static_cast<std::uint32_t>(address), value});
     std::fclose(f);
     return true;
+}
+
+namespace {
+std::mutex g_live_mutex;
+std::vector<Patch> g_live;                // the set (set_live_patches)
+std::vector<std::uint64_t> g_live_before; // what each place held when they were switched on
+std::atomic<bool> g_live_wanted{false};
+std::atomic<bool> g_live_applied{false};  // written on the game thread (and by set_live_patches)
+
+std::uint64_t load_sized(std::uint32_t address, unsigned bytes) {
+    return bytes == 1 ? ld8(address) : bytes == 2 ? ld16(address) : bytes == 4 ? ld32(address) : ld64(address);
+}
+
+void store_sized(std::uint32_t address, unsigned bytes, std::uint64_t value) {
+    switch (bytes) {
+    case 1: st8(address, static_cast<std::uint8_t>(value)); break;
+    case 2: st16(address, static_cast<std::uint16_t>(value)); break;
+    case 4: st32(address, static_cast<std::uint32_t>(value)); break;
+    default: st64(address, value); break;
+    }
+}
+
+std::uint64_t sized(std::uint64_t value, unsigned bytes) { return bytes >= 8 ? value : value & ((1ull << (bytes * 8)) - 1); }
+
+// Each vertical blank, after the patches of --patches.
+void apply_live_patches() {
+    const bool wanted = g_live_wanted.load(std::memory_order_relaxed);
+    if (!wanted && !g_live_applied) return;
+    std::lock_guard lock(g_live_mutex);
+    if (wanted && !g_live_applied) {
+        g_live_before.clear();
+        for (const Patch &p : g_live) g_live_before.push_back(load_sized(p.address, p.bytes));
+        g_live_applied = true;
+    }
+    if (wanted) {
+        for (const Patch &p : g_live) store_sized(p.address, p.bytes, p.value);
+        return;
+    }
+    for (std::size_t i = 0; i < g_live.size() && i < g_live_before.size(); ++i) {
+        const Patch &p = g_live[i];
+        if (load_sized(p.address, p.bytes) == sized(p.value, p.bytes)) store_sized(p.address, p.bytes, g_live_before[i]);
+    }
+    g_live_applied = false;
+}
+}  // namespace
+
+void set_live_patches(std::vector<Patch> patches) {
+    std::lock_guard lock(g_live_mutex);
+    g_live = std::move(patches);
+    g_live_before.clear();
+    g_live_applied = false;
+}
+
+void switch_live_patches(bool on) { g_live_wanted.store(on, std::memory_order_relaxed); }
+
+bool live_patches_on() { return g_live_wanted.load(std::memory_order_relaxed); }
+
+bool load_patches(const std::string &path) {
+    return read_patches(path, g_options.patches);
 }
 
 bool parse_axis(const std::string &spec, AxisPress &press) {

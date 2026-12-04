@@ -86,6 +86,11 @@ final class FfxMenu extends FrameLayout {
     static final String[] CONFIG_HELP = {"Stereo or mono sound.", "Subtitles during scenes.", "The speaker's name with the subtitles.",
             "Default: the game's menu cursors start at the top. Memory: they stay where they were.", "The help line in the game's menus.",
             "Default: aeons' full summoning scenes. Short: shorter ones.", "The mini-map on the field.", "Controller vibration."};
+    // The app's own display settings under the game's: widescreen (widescreen.txt in the files folder holds the patch lines, see
+    // DualActivity.nativeWidescreen; the row is there only with it) and the inner resolution (switched live; the runner keeps it in
+    // keys.ini for the next start).
+    static final String WIDESCREEN_FILE = "widescreen.txt", DISPLAY_PREFS = "display";
+    static final String[] SCALE_CHOICES = {"1x", "2x"};
     static final int NODE_TYPES = 119;  // entries of the game's node text table (Lv. 3 Lock ... Ultima)
     private static final boolean[] JOINED_NOW = new boolean[7];
     // gear: 22-byte entries from GEAR_BASE (+0 name id, +2 exists, +4 owner, +5 0 weapon / 1 armor, +11 slots, +14 four ability ids,
@@ -190,6 +195,7 @@ final class FfxMenu extends FrameLayout {
     private int tableSearchTick = -100;
     private String lastEquip = "", lastAbility = "";
     private String lastOverdrive = "", lastAeon = "", lastFormation = "", lastConfig = "";
+    private boolean wideOn = false;
     private final LinearLayout overdrivePage, overdriveTabs, overdriveBody, aeonPage, aeonTabs, aeonBody, formationPage, formationBody,
             configPage, configBody;
     private String[] modeDescs;
@@ -2076,7 +2082,8 @@ final class FfxMenu extends FrameLayout {
     /** The Config page: each setting with its two choices, the one in use lit. */
     private void refreshConfig() {
         final int a = DualActivity.peek1(CONFIG_A, 1), b = DualActivity.peek1(CONFIG_B, 1);
-        String key = a + ":" + b;
+        final int scale = DualActivity.nativeVideoScale(0);
+        String key = a + ":" + b + ":" + wideOn + ":" + scale;
         if (key.equals(lastConfig)) return;
         lastConfig = key;
         configBody.removeAllViews();
@@ -2104,6 +2111,58 @@ final class FfxMenu extends FrameLayout {
             rlp.setMargins(0, k == 0 ? 0 : 6, 0, 0);
             configBody.addView(r, rlp);
         }
+        TextView display = text("Display", 20, GOLD, true);
+        display.setPadding(8, 18, 0, 4);
+        configBody.addView(display);
+        if (filesFile(WIDESCREEN_FILE).exists())
+            choiceRow("Widescreen", new String[]{"Off", "On"}, wideOn ? 1 : 0, "Wider 3D view on the top screen (16:9).", c -> {
+                if (!setWidescreen(c == 1)) help.setText("The widescreen patch lines are missing (" + WIDESCREEN_FILE + ").");
+            });
+        choiceRow("Resolution", SCALE_CHOICES, Math.max(0, Math.min(SCALE_CHOICES.length - 1, scale - 1)),
+                "2x is sharper; it uses more of the GPU.", c -> DualActivity.nativeVideoScale(c + 1));
+    }
+
+    /** A row of the Config page's Display part: a name, then its choices with the one in use lit. */
+    private void choiceRow(String name, String[] choices, int on, String about, java.util.function.IntConsumer pick) {
+        LinearLayout r = row();
+        r.setPadding(26, 0, 12, 0);
+        r.setBackground(panel(PANEL_TOP, PANEL_BOTTOM, RIM, 12));
+        r.setOnClickListener(tick(v -> help.setText(about)));
+        r.addView(text(name, 20, TEXT, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        for (int c = 0; c < choices.length; ++c) {
+            final int choice = c;
+            final boolean lit = c == on;
+            TextView t = text(choices[c], 18, lit ? INK : TEXT, true);
+            t.setGravity(Gravity.CENTER);
+            t.setSingleLine(true);
+            if (lit) t.setShadowLayer(0, 0, 0, 0);
+            t.setBackground(lit ? panel(GOLD, Color.rgb(200, 150, 60), GOLD, 10) : panel(CMD_TOP, CMD_BOTTOM, RIM, 10));
+            t.setOnClickListener(v -> {
+                gameSound(SOUND_SELECT);
+                help.setText(name + ": " + choices[choice] + ".  " + about);
+                pick.accept(choice);
+                lastConfig = "";
+                refresh();
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, 54, 0.6f);
+            lp.setMargins(8, 0, 0, 0);
+            r.addView(t, lp);
+        }
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 72);
+        rlp.setMargins(0, 6, 0, 0);
+        configBody.addView(r, rlp);
+    }
+
+    private java.io.File filesFile(String name) {
+        return new java.io.File(getContext().getExternalFilesDir(null), name);
+    }
+
+    /** Widescreen on or off (and remembered); false when widescreen.txt is missing. */
+    private boolean setWidescreen(boolean on) {
+        if (!DualActivity.nativeWidescreen(filesFile(WIDESCREEN_FILE).getPath(), on)) return false;
+        wideOn = on;
+        getContext().getSharedPreferences(DISPLAY_PREFS, 0).edit().putBoolean("widescreen", on).apply();
+        return true;
     }
 
     /** Sets one of the game's options: its bit, as the game's Config does it; Sound also goes to the sound driver through the game's
@@ -2803,6 +2862,7 @@ final class FfxMenu extends FrameLayout {
 
     void refresh() {
         ++ticks;
+        if (ticks == 1 && getContext().getSharedPreferences(DISPLAY_PREFS, 0).getBoolean("widescreen", false)) setWidescreen(true);
         // A battle is on from its first command prompt until no prompt has come for 15 s (the block is not cleared after a battle, so
         // only the prompt flag tells), and never while the field menu is open.
         final int listAt = DualActivity.peek1(BATTLE_LIST, 4) & 0x1FFFFFFF;

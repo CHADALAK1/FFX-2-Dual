@@ -127,6 +127,10 @@ bool g_have_previous = false;
 std::uint32_t g_scale = 1, g_copy_words = 1u << 20, g_field_words = 1u << 19;
 std::uint32_t g_sharp_2d = 1;
 bool g_scale_edges = true;  // PS2_SCALE_EDGES=0: upscaled 2D pieces drawn as triangles may read past their texels (EDGE_CLAMP in gs.wgsl)
+// The shape the picture is shown in, set by each present(): 16:9 with a widescreen patch, but 4:3 when the picture goes to the second
+// screen, which gets the game's 2D (its menu): a widescreen patch widens the 3D view and leaves the 2D drawn for 4:3
+bool g_wide_picture = false;
+float picture_aspect() { return g_wide_picture ? 16.0f / 9.0f : 4.0f / 3.0f; }
 
 std::uint32_t field_base(std::uint32_t field) { return g_copy_words + (field & 1u) * g_field_words; }
 
@@ -3698,7 +3702,7 @@ void encode_present(WGPUCommandEncoder enc, WGPUTextureView view, const WGPUPass
     rd.timestampWrites = timestamps;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rd);
     const float w = static_cast<float>(g_surface_width), h = static_cast<float>(g_surface_height);
-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float aspect = picture_aspect();
     const float vw = std::min(w, h * aspect), vh = vw / aspect;
     wgpuRenderPassEncoderSetViewport(rp, (w - vw) * 0.5f, (h - vh) * 0.5f, vw, vh, 0.0f, 1.0f);
     if (ref) {
@@ -6562,7 +6566,7 @@ void set_scale(std::uint32_t new_scale) {
         const std::uint32_t param = display_params(g_last_src, current);
         push_display(g_last_src, current, param);
         const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
-        const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+        const float aspect = picture_aspect();
         const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
         const std::uint32_t blit[12] = {g_last_src.width * g_scale, g_last_src.height * g_scale, current, previous, 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options(), 0u, 0u, 0x3F800000u, 0x3F800000u};
         wgpuQueueWriteBuffer(g_queue, g_blit_params, 0, blit, sizeof blit);
@@ -6747,7 +6751,9 @@ void present_crop(const std::uint32_t *words) {
         return;
     }
     const float W = static_cast<float>(g_surface_width), H = static_cast<float>(g_surface_height);
-    const float picture = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    // 4:3 even with a widescreen patch: what goes to the second screen is the game's 2D (its menu, a list window), which a widescreen
+    // patch leaves drawn for 4:3 (it widens the 3D view); shown 16:9 it would be stretched
+    const float picture = 4.0f / 3.0f;
     const float aspect = picture * c.w / c.h;
     const float band = std::max(1.0f, c.height * H);
     const float vw = std::min(W, band * aspect), vh = vw / aspect;
@@ -6825,6 +6831,7 @@ bool present(const DisplaySource &src) {
         g_same.valid = false;  // the screen that now gets the pictures shows this one even if it looks like the last
     }
     const second::Swap swap(to_second);
+    g_wide_picture = g_options.widescreen && !to_second;
     g_last_src = src;
     apply_pending_scale();
     static PresentLog log;
@@ -6874,7 +6881,7 @@ bool present(const DisplaySource &src) {
     const std::uint32_t param = display_params(src, current);
     push_display(src, current, param);
     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float aspect = picture_aspect();
     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
     const std::uint32_t blit[12] = {src.width * g_scale, src.height * g_scale, current, previous, blend ? 1u : 0u, static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options(), 0u, 0u, 0x3F800000u, 0x3F800000u};
     post::drain();  // the last picture is presented before this one's acquire
@@ -7081,7 +7088,7 @@ bool present_again() {
     // the same picture as the last present (its fields are still in the scratch buffer: the game draws nothing while it waits), with the
     // window's size and the picture look of now
     const float sw = static_cast<float>(g_surface_width), sh = static_cast<float>(g_surface_height);
-    const float aspect = g_options.widescreen ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float aspect = picture_aspect();
     const float vw = std::min(sw, sh * aspect), vh = vw / aspect;
     const std::uint32_t tail[3] = {static_cast<std::uint32_t>(vw), static_cast<std::uint32_t>(vh), ps2::video_options()};
     wgpuQueueWriteBuffer(g_queue, g_blit_params, 20, tail, sizeof tail);
