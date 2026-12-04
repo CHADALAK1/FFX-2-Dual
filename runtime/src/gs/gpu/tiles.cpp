@@ -11,6 +11,7 @@
 #include <deque>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef __EMSCRIPTEN__
@@ -138,6 +139,36 @@ void Builder::add_spans(const std::uint32_t *rec, std::uint32_t lo, std::uint32_
     const auto whole = [&] {
         for (int ty = ty0; ty <= ty1; ++ty) spans.push_back({row_with_strips(ty, by0, by1), static_cast<std::int16_t>(tx0), static_cast<std::int16_t>(tx1), prim});
     };
+    // A line (kind 2) reaches few of the tiles of its box when it runs slantwise: in each tile row, only the columns where the segment is within that
+    // row. The raster program draws a line's pixel (x, y) only when x and y are the rounded point of the segment at some t in [0, 1) (shade_at, case
+    // 2u), so the point is within half a pixel of the pixel in both directions. FFX's battle transition draws 1857 lines a picture from the middle
+    // of the screen out to its edges: their boxes put 890,000 entries in the lists (480 tiles a line), the rows below 84,000, and that one command
+    // took 127 ms of GPU time a picture on the Thor before, 23 ms now (tests/tile_lists.cpp check_lines; tests/line_draw.cpp, the same pixels).
+    if ((rec[1] & kKindMask) == 2 && tx1 - tx0 >= 2 && ty1 > ty0) {
+        const double lx0 = u2f(rec[4]), ly0 = u2f(rec[5]), lx1 = u2f(rec[6]), ly1 = u2f(rec[7]);
+        const double dx = lx1 - lx0, dy = ly1 - ly0;
+        if (std::isfinite(lx0) && std::isfinite(ly0) && std::isfinite(dx) && std::isfinite(dy) && std::fabs(dy) >= 1.0) {
+            const double eps = 0.01;  // the drawing program's float sums stay within a thousandth of a pixel of the exact segment
+            for (int ty = ty0; ty <= ty1; ++ty) {
+                // the pixel rows with an upscaled row in tile row ty, the part of the segment within half a pixel of them, and the pixel columns within
+                // half a pixel of that part
+                const int py0 = ty * tile / sc, py1 = (ty * tile + tile - 1) / sc;
+                double ta = (py0 - 0.5 - eps - ly0) / dy, tb = (py1 + 0.5 + eps - ly0) / dy;
+                if (ta > tb) std::swap(ta, tb);
+                ta = std::max(ta, 0.0);
+                tb = std::min(tb, 1.0);
+                if (ta > tb) continue;
+                double xa = lx0 + dx * ta, xb = lx0 + dx * tb;
+                if (xa > xb) std::swap(xa, xb);
+                const int px0 = static_cast<int>(std::ceil(std::clamp(xa - 0.5 - eps, -8192.0, 8192.0)));
+                const int px1 = static_cast<int>(std::floor(std::clamp(xb + 0.5 + eps, -8192.0, 8192.0)));
+                const int rx0 = std::max(tx0, static_cast<int>(std::floor(static_cast<double>(px0 * sc) / tile)));
+                const int rx1 = std::min(tx1, static_cast<int>(std::floor(static_cast<double>(px1 * sc + sc - 1) / tile)));
+                if (rx0 <= rx1) spans.push_back({row_with_strips(ty, by0, by1), static_cast<std::int16_t>(rx0), static_cast<std::int16_t>(rx1), prim});
+            }
+            return;
+        }
+    }
     if ((rec[1] & kKindMask) != 0 || tx1 - tx0 < 2) {
         whole();
         return;

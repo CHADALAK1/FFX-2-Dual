@@ -652,6 +652,14 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2uploadwordstest PRIVATE synchronization)
     endif()
+    # random lines through the drawing program (tile lists and raster loop), a checksum of graphics memory per case to compare before and after a
+    # change to how lines are drawn: ninja ps2linedrawtest
+    add_executable(ps2linedrawtest EXCLUDE_FROM_ALL tests/line_draw.cpp)
+    target_include_directories(ps2linedrawtest PRIVATE runtime/src)
+    target_link_libraries(ps2linedrawtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2linedrawtest PRIVATE synchronization)
+    endif()
     # when the VIF1 and GIF channel ends come in Airblade's start-up sequence (issue #110), and a program acknowledge that eats a pending end: ninja ps2airbladedmatest
     add_executable(ps2airbladedmatest EXCLUDE_FROM_ALL tests/airblade_dma_order.cpp)
     target_include_directories(ps2airbladedmatest PRIVATE runtime/src)

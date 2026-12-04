@@ -1,5 +1,6 @@
 // The tile lists of a drawing batch (runtime/src/gs/gpu/tiles.cpp) against the way they were built before (a copy of that code below, `ref`),
 // word for word: the table of touched tiles, its order, the offsets and every list. No game needed: ninja ps2tilelisttest
+// The lines' lists are also checked on their own (check_lines): every tile where the raster program can draw a pixel of a line must list it.
 //
 //   ps2tilelisttest                 random batches (triangles from the drawing thread's set-up, sprites, lines, points), scales 1 to 4
 //   ps2tilelisttest <dump> [reps]   batches recorded from a game (a file of {u32 shapes, shapes * 28 words}), checked and timed both ways
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <utility>
 #include <vector>
 
 using ps2::gs::Vertex;
@@ -24,7 +26,7 @@ using tiles::kPrimWords;
 
 namespace ref {
 
-// ---- the earlier tile-list builder, kept as the reference ----
+// ---- the earlier tile-list builder, kept as the reference (with the rule for lines tiles.cpp has had since, checked on its own by check_lines) ----
 
 int g_scale = 1, g_tile = 8, g_per_row = 256;
 
@@ -58,6 +60,31 @@ struct Builder {
         const auto whole = [&] {
             for (int ty = ty0; ty <= ty1; ++ty) spans.push_back({static_cast<std::int16_t>(ty), static_cast<std::int16_t>(tx0), static_cast<std::int16_t>(tx1), prim});
         };
+        if ((rec[1] & kKindMask) == 2 && tx1 - tx0 >= 2 && ty1 > ty0) {  // a line: in each tile row, the columns its segment reaches
+            const double lx0 = u2f(rec[4]), ly0 = u2f(rec[5]), lx1 = u2f(rec[6]), ly1 = u2f(rec[7]);
+            const double dx = lx1 - lx0, dy = ly1 - ly0;
+            if (std::isfinite(lx0) && std::isfinite(ly0) && std::isfinite(dx) && std::isfinite(dy) && std::fabs(dy) >= 1.0) {
+                const double eps = 0.01;  // the drawing program's float sums stay within a thousandth of a pixel of the exact segment
+                for (int ty = ty0; ty <= ty1; ++ty) {
+                    // the pixel rows with an upscaled row in tile row ty, the part of the segment within half a pixel of them, and the pixel columns within
+                    // half a pixel of that part
+                    const int py0 = ty * tile / sc, py1 = (ty * tile + tile - 1) / sc;
+                    double ta = (py0 - 0.5 - eps - ly0) / dy, tb = (py1 + 0.5 + eps - ly0) / dy;
+                    if (ta > tb) std::swap(ta, tb);
+                    ta = std::max(ta, 0.0);
+                    tb = std::min(tb, 1.0);
+                    if (ta > tb) continue;
+                    double xa = lx0 + dx * ta, xb = lx0 + dx * tb;
+                    if (xa > xb) std::swap(xa, xb);
+                    const int px0 = static_cast<int>(std::ceil(std::clamp(xa - 0.5 - eps, -8192.0, 8192.0)));
+                    const int px1 = static_cast<int>(std::floor(std::clamp(xb + 0.5 + eps, -8192.0, 8192.0)));
+                    const int rx0 = std::max(tx0, static_cast<int>(std::floor(static_cast<double>(px0 * sc) / tile)));
+                    const int rx1 = std::min(tx1, static_cast<int>(std::floor(static_cast<double>(px1 * sc + sc - 1) / tile)));
+                    if (rx0 <= rx1) spans.push_back({static_cast<std::int16_t>(ty), static_cast<std::int16_t>(rx0), static_cast<std::int16_t>(rx1), prim});
+                }
+                return;
+            }
+        }
         if ((rec[1] & kKindMask) != 0 || tx1 - tx0 < 2) {
             whole();
             return;
@@ -160,8 +187,9 @@ void configure(int scale) {
     ref::g_per_row = (2048 * scale + 7) / 8;
 }
 
-// One random batch: shapes of every kind, sizes from below a pixel to the whole screen, clustered like a model's mesh.
-std::vector<std::uint32_t> random_batch(std::mt19937 &rng, std::uint32_t shapes) {
+// One random batch: shapes of every kind, sizes from below a pixel to the whole screen, clustered like a model's mesh. With `lines_only`, only lines,
+// a quarter of them rays from the middle of the cluster out to far away (FFX's battle transition draws such a fan of lines from the middle of the screen).
+std::vector<std::uint32_t> random_batch(std::mt19937 &rng, std::uint32_t shapes, bool lines_only = false) {
     std::vector<std::uint32_t> out;
     out.reserve(static_cast<std::size_t>(shapes) * kPrimWords);
     const std::uint32_t full = 2047u << 16;
@@ -177,7 +205,7 @@ std::vector<std::uint32_t> random_batch(std::mt19937 &rng, std::uint32_t shapes)
             const float v = std::clamp(c + d(rng), -2000.0f, 3800.0f);
             return static_cast<std::uint32_t>(static_cast<int>(v * 16.0f) + 0x8000);
         };
-        const std::uint32_t kind = rng() % 20;
+        const std::uint32_t kind = lines_only ? 18u : rng() % 20;
         if (kind < 16) {  // triangle
             Vertex v[3] = {};
             for (Vertex &p : v) p.x = coord(cx), p.y = coord(cy);
@@ -185,8 +213,34 @@ std::vector<std::uint32_t> random_batch(std::mt19937 &rng, std::uint32_t shapes)
             if (rng() % 8 == 0) v[1].y = v[0].y;  // a horizontal edge
             if (rng() % 64 == 0) v[2] = v[1];      // no area
             if (!ps::triangle(rec, box, v, 0x8000, 0x8000, 1.0f, full, full, false, true)) continue;
-        } else {  // sprite, line or point: the lists use only the box
-            rec[1] = kind < 18 ? 1u : kind < 19 ? 2u : 3u;
+        } else if (kind == 18) {  // a line, set up as gpu.cpp does (GS shape kinds 1 and 2): end points, steps, a box a pixel wider on each side
+            const auto at = [&](float c) { return static_cast<float>(static_cast<int>(coord(c)) - 0x8000) / 16.0f; };
+            float x0 = at(cx), y0 = at(cy), x1 = at(cx), y1 = at(cy);
+            const std::uint32_t shape = rng() % 16;
+            if (shape < 4) {  // a ray out from the cluster's middle
+                const float angle = static_cast<float>(rng() % 3600) * 0.00174533f, length = static_cast<float>(100 + rng() % 1500);
+                x0 = cx + static_cast<float>(rng() % 33) / 16.0f, y0 = cy + static_cast<float>(rng() % 33) / 16.0f;
+                x1 = std::clamp(x0 + std::cos(angle) * length, -2000.0f, 3800.0f), y1 = std::clamp(y0 + std::sin(angle) * length, -2000.0f, 3800.0f);
+            } else if (shape == 4) {
+                x1 = x0;  // upright
+            } else if (shape == 5) {
+                y1 = y0;  // flat
+            } else if (shape == 6) {
+                x1 = x0, y1 = y0;  // a point
+            } else if (shape == 7) {
+                y1 = y0 + static_cast<float>(static_cast<int>(rng() % 5) - 2) / 4.0f;  // almost flat
+            }
+            const int steps = static_cast<int>(std::max(std::fabs(x1 - x0), std::fabs(y1 - y0)));
+            rec[1] = 2;
+            std::memcpy(&rec[4], &x0, 4);
+            std::memcpy(&rec[5], &y0, 4);
+            std::memcpy(&rec[6], &x1, 4);
+            std::memcpy(&rec[7], &y1, 4);
+            rec[8] = static_cast<std::uint32_t>(steps);
+            box[0] = static_cast<int>(std::floor(std::min(x0, x1))) - 1, box[2] = static_cast<int>(std::ceil(std::max(x0, x1))) + 1;
+            box[1] = static_cast<int>(std::floor(std::min(y0, y1))) - 1, box[3] = static_cast<int>(std::ceil(std::max(y0, y1))) + 1;
+        } else {  // sprite or point: the lists use only the box
+            rec[1] = kind < 18 ? 1u : 3u;
             const int x0 = static_cast<int>(coord(cx) - 0x8000) / 16, y0 = static_cast<int>(coord(cy) - 0x8000) / 16;
             const int x1 = static_cast<int>(coord(cx) - 0x8000) / 16, y1 = static_cast<int>(coord(cy) - 0x8000) / 16;
             box[0] = std::min(x0, x1), box[1] = std::min(y0, y1), box[2] = std::max(x0, x1), box[3] = std::max(y0, y1);
@@ -223,6 +277,71 @@ std::size_t check(const std::vector<Batch> &batches, const char *what) {
         }
     }
     std::printf("%s: %zu batches, %zu words, %zu differ\n", what, batches.size(), entries, bad);
+    return bad;
+}
+
+// The lines against the lists, apart from both builders: every pixel the raster program can draw for a line (shade_at, case 2u in gs.wgsl: the
+// pixel is the rounded point of the segment at t = k / steps, k in [0, max(steps, 1))) and that is inside the line's box (the raster loop's test)
+// must find the line in the list of each tile its upscaled samples fall in. The pixels taken are all within 0.501 of a point (not only the rounded
+// one), for the float sums of the drawing program that may round the other way. Also counts the lines' entries now and with their whole box.
+std::size_t check_lines(const std::vector<Batch> &batches, const char *what) {
+    const int sc = ref::g_scale, tile = ref::g_tile, per_row = ref::g_per_row;
+    std::vector<std::uint32_t> mark(static_cast<std::size_t>(per_row) * static_cast<std::size_t>(per_row), 0);
+    std::uint32_t stamp = 0;
+    std::size_t bad = 0, lines = 0, pixels = 0;
+    std::uint64_t entries = 0, boxes = 0;
+    for (const Batch &b : batches) {
+        const std::uint32_t n = b.shapes();
+        if (!n) continue;
+        const tiles::Lists lists = tiles::build_now(b.prims.data(), n, room, nullptr);
+        if (lists.strips) {
+            std::printf("  %s: the lists are kept per strip, check_lines reads only lists per tile\n", what);
+            return bad + 1;
+        }
+        std::vector<std::vector<std::uint32_t>> where(n);  // the tiles whose lists have each line
+        const auto *halves = reinterpret_cast<const std::uint16_t *>(g_out.data() + lists.table);
+        for (std::uint32_t i = 0; i < lists.tiles; ++i) {
+            const std::uint32_t xy = g_out[i * 2], t = (xy & 0xFFFFu) + (xy >> 16) * static_cast<std::uint32_t>(per_row);
+            for (std::uint32_t h = g_out[i * 2 + 1]; h < g_out[i * 2 + 3]; ++h)
+                if ((b.prims[static_cast<std::size_t>(halves[h]) * kPrimWords + 1] & kKindMask) == 2) where[halves[h]].push_back(t);
+        }
+        for (std::uint32_t p = 0; p < n; ++p) {
+            const std::uint32_t *rec = b.prims.data() + static_cast<std::size_t>(p) * kPrimWords;
+            if ((rec[1] & kKindMask) != 2) continue;
+            ++lines;
+            const int bx0 = static_cast<int>(rec[2] & 0xFFFFu), by0 = static_cast<int>(rec[2] >> 16), bx1 = static_cast<int>(rec[3] & 0xFFFFu),
+                      by1 = static_cast<int>(rec[3] >> 16);
+            boxes += static_cast<std::uint64_t>((bx1 * sc + sc - 1) / tile - bx0 * sc / tile + 1) * static_cast<std::uint64_t>((by1 * sc + sc - 1) / tile - by0 * sc / tile + 1);
+            entries += where[p].size();
+            ++stamp;
+            for (const std::uint32_t t : where[p]) mark[t] = stamp;
+            const float x0 = ref::u2f(rec[4]), y0 = ref::u2f(rec[5]), x1 = ref::u2f(rec[6]), y1 = ref::u2f(rec[7]);
+            const int steps = static_cast<int>(rec[8]), count = std::max(steps, 1);
+            bool missed = false;
+            for (int k = 0; k < count && !missed; ++k) {
+                const float t = steps != 0 ? static_cast<float>(k) / static_cast<float>(steps) : 0.0f;
+                const float fx = x0 + (x1 - x0) * t, fy = y0 + (y1 - y0) * t;
+                const int ax = std::max(bx0, static_cast<int>(std::ceil(fx - 0.501f))), bx = std::min(bx1, static_cast<int>(std::floor(fx + 0.501f)));
+                const int ay = std::max(by0, static_cast<int>(std::ceil(fy - 0.501f))), by = std::min(by1, static_cast<int>(std::floor(fy + 0.501f)));
+                for (int y = ay; y <= by && !missed; ++y)
+                    for (int x = ax; x <= bx && !missed; ++x) {
+                        ++pixels;
+                        for (int sy = y * sc; sy < y * sc + sc && !missed; ++sy)
+                            for (int sx = x * sc; sx < x * sc + sc; ++sx)
+                                if (mark[static_cast<std::size_t>(sy / tile) * static_cast<std::size_t>(per_row) + static_cast<std::size_t>(sx / tile)] != stamp) {
+                                    if (bad < 5)
+                                        std::printf("  %s: line %u (%.3f, %.3f)-(%.3f, %.3f), %d steps: pixel (%d, %d) is in tile (%d, %d), whose list lacks it\n", what, p,
+                                                    x0, y0, x1, y1, steps, x, y, sx / tile, sy / tile);
+                                    missed = true;
+                                    break;
+                                }
+                    }
+            }
+            bad += missed;
+        }
+    }
+    std::printf("%s: %zu lines, %zu pixels: %zu lines miss a tile; their entries %llu (%llu with their whole box)\n", what, lines, pixels, bad,
+                static_cast<unsigned long long>(entries), static_cast<unsigned long long>(boxes));
     return bad;
 }
 
@@ -309,6 +428,7 @@ int main(int argc, char **argv) {
         std::fclose(f);
         configure(1);
         bad += check(batches, argv[1]);
+        bad += check_lines(batches, argv[1]);
         bad += check_stream(batches, argv[1]);
         bench(batches, argc > 2 ? std::atoi(argv[2]) : 5);
         return bad ? 1 : 0;
@@ -318,10 +438,12 @@ int main(int argc, char **argv) {
         std::mt19937 rng(1234u + static_cast<unsigned>(scale));
         std::vector<Batch> batches;
         for (int i = 0; i < 300; ++i) batches.push_back({random_batch(rng, i % 10 == 0 ? 20000u : 1u + rng() % 600u)});
+        for (int i = 0; i < 40; ++i) batches.push_back({random_batch(rng, i % 8 == 0 ? 4000u : 1u + rng() % 400u, true)});
         batches.push_back({});  // an empty batch
         char what[32];
         std::snprintf(what, sizeof what, "random, scale %d", scale);
         bad += check(batches, what);
+        bad += check_lines(batches, what);
         bad += check_stream(batches, what);
         if (argc > 1 && scale == 1) bench(batches, argc > 2 ? std::atoi(argv[2]) : 5);
     }
