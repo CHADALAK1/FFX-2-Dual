@@ -118,20 +118,35 @@ final class FfxMenu extends FrameLayout {
     static final int BATTLE_READY = 0x3217D1, BATTLE_TURN = 0x3217D8, BATTLE_CURSOR = 0x3217DE, BATTLE_LIST = 0x3217F0;
     static final int PAGE_BATTLE = 100;
     // the submenu (a Skill or Magic list, then the target): a block 0x100 after the command block; +0xC0 is not 0 while a list is
-    // open (the list: 0x01 Overdrive, 0x10 Kimahri's Skill, 0x13 Blk Magic, 0x02 Auron's Skill, 0x14 Item; it stays so while that
-    // entry's target is chosen and back at the commands, until Attack or the action; 0 after a battle), +0xDC the first entry shown,
-    // +0xDE the cursor (an entry number; two entries a row)
+    // open (the list: 0x01 Overdrive, 0x02 Yuna's Wht Magic or Auron's Skill, 0x04 an aeon's Blk Magic, 0x06 Summon, 0x10 Kimahri's
+    // Skill, 0x13 Blk Magic, 0x14 Item, 0x15 Tidus's Special; it stays so while that entry's target is chosen, through the action
+    // and back at the commands, until Attack; 0 after a battle), +0xDC the first entry shown, +0xDE the cursor (an entry number:
+    // two entries a row, one in the Summon list)
     static final int LIST_OPEN = 0x3218C0, LIST_FIRST = 0x3218DC, LIST_CURSOR = 0x3218DE;
-    // The camera the battle last asked for: the first entry of the battle camera's request queue (16 entries of u16 {kind, actor,
-    // frames, camera} from 0x645690, the count at 0x645688 back to 0 once taken). The battle menu asks for camera 25 while a target
-    // is chosen (0x1C82D0, from the menu at 0x21C340, for Attack, a list entry or an item; 132 when going back), and the action's
-    // own cameras replace it as soon as it starts. 25 in every target dump (Kilika, Djose Highroad, Sin) and in none of about 90
-    // others (commands, lists, actions and enemy turns sampled every 400 ms). 0x3217BC, used before, stayed 0 while targeting in Sin
-    // and was 1 through actions in Kilika.
-    static final int CAMERA = 0x645696, CAMERA_TARGET = 25;
+    // Whose choice the battle waits for: the character's number (BATTLE_TURN's) from their command prompt, through its lists and
+    // its target, until the choice is made; 0xFF from then on, through actions, summons and enemy turns. Written only when that
+    // changes (watched: 0xFF as the battle menu starts, the number as a prompt comes up, 0xFF as the target is confirmed), so it
+    // is never caught halfway. So in all of about 150 battle RAM dumps (Besaid, Kilika, the Djose Highroad, Sin; commands, lists,
+    // targets, actions, a summon and its aeon); 0 or 0xFF outside battle. Found 2026-12-04, replacing the battle camera (25 while a
+    // target is chosen, but not asked for again when a target follows an action that has not quite ended, so it could stay 25
+    // into the next turn's commands and actions). 0x31621E agrees, but is cleared and set again every other frame.
+    static final int BATTLE_INPUT_WHO = 0x3220B4, NOBODY = 0xFF;
+    // The battle menu's windows: WINDOW_COUNT records of WINDOW_SIZE bytes from WINDOWS (the command window first: its state is
+    // BATTLE_READY). +1 the state, WINDOW_ACTIVE for the one taking input, the newest on top (a window keeps it after its choice
+    // is made, through the action, so BATTLE_INPUT_WHO says whether it is still being chosen); +140 the routine that runs it, which
+    // says what it is: the commands, a two-column list (Skill, Magic, Item, also an aeon's), the Overdrive window, the Summon list
+    // (one column) or the target.
+    static final int WINDOWS = 0x3217D0, WINDOW_COUNT = 8, WINDOW_SIZE = 204, WINDOW_STATE = 1, WINDOW_ACTIVE = 4, WINDOW_RUN = 140;
+    static final int RUN_COMMANDS = 0x20E960, RUN_LIST = 0x20FC10, RUN_OVERDRIVE = 0x20ECF0, RUN_SUMMON = 0x210310, RUN_TARGET = 0x210E78;
+    // who is targeted: bit n for character n (the party, then the aeons; see NAME_TABLE), bit 20 + n for the n-th enemy record
+    static final int TARGET_SET = 0x316110, TARGET_FIRST_ENEMY = 20;
+    // The characters' names as the player gave them: NAME_SIZE bytes each from NAME_TABLE in character order (Tidus, Yuna, Auron,
+    // Kimahri, Wakka, Lulu, Rikku, Seymour, then the aeons from Valefor to Mindy, the 18th). An aeon's turn is turn number 8 and
+    // up, its block CHAR_SIZE apart like the party's (found 2026-12-04 with Valefor out).
+    static final int NAME_TABLE = 0x31C62C, NAME_SIZE = 20, CHARACTERS = 18;
     // on the field: 2 on the field and in its menus, 0 in a battle (every RAM dump so far, about 110: Besaid, the S.S. Winno and
     // Kilika; commands, lists, targets and actions in battle; the field, the menu and right after a battle). The battle's own blocks
-    // are not cleared after a battle (the last camera can stay the target one), so this is what ends the panel.
+    // are not all cleared after a battle, so this is what ends the panel.
     static final int ON_FIELD = 0x310774;
     // The field's state word (record 0 of the engine's, which the event scripts' native functions change): bit 1 is on while the
     // player has control (the scripts' functions 005D and 005E, enable and disable player control, set and clear it, so it is off
@@ -168,12 +183,14 @@ final class FfxMenu extends FrameLayout {
     // holding one entry (Swordplay, Bushido).
     static final int OD_BAR = 0x28, OD_BAR_FULL = 155, LIST_OVERDRIVE = 1;
     // 4 while a list window shows (every list and the Overdrive one; also from Attack on, where LIST_OPEN is 0), 0 once its entry is
-    // taken: while the target is chosen and through the action, when LIST_OPEN still holds the list's kind
+    // taken and a target follows (not after a Summon entry, which has none)
     static final int LIST_SHOWN = 0x32189D, LIST_SHOWN_ON = 4;
     // where the game draws them, in parts of its picture: the list window (two columns, three rows) and the help line
     static final float[] LIST_WINDOW = {0.0f, 0.80f, 0.73f, 0.18f}, HELP_LINE = {0.0f, 0.0f, 1.0f, 0.095f};
     static final float LIST_ROW0 = 0.841f, LIST_ROW_STEP = 0.048f, LIST_COLUMN_SPLIT = 0.40f;
-    static final int VIEW_COMMANDS = 0, VIEW_LIST = 1, VIEW_TARGET = 2, VIEW_WAIT = 3;
+    // VIEW_TARGET_ALL: more than one target at once (Flee: the whole party), named on this screen (the game draws no help line
+    // for Flee's, so there is nothing to show of it)
+    static final int VIEW_COMMANDS = 0, VIEW_LIST = 1, VIEW_TARGET = 2, VIEW_WAIT = 3, VIEW_TARGET_ALL = 4;
     static final String[] ABILITY_GROUPS = {"Skill", "Special", "White Magic", "Black Magic"};
     static final int[] ABILITY_GROUP_START = {0, 16, 37, 59, 78};
 
@@ -2342,7 +2359,8 @@ final class FfxMenu extends FrameLayout {
         final float u = LIST_WINDOW[0] + x / cropW * LIST_WINDOW[2], v = LIST_WINDOW[1] + y / cropH * LIST_WINDOW[3];
         final int row = Math.round((v - LIST_ROW0) / LIST_ROW_STEP);
         if (row < 0 || row > 2) return;
-        final int col = u < LIST_COLUMN_SPLIT ? 0 : 1;
+        final int columns = topWindow() == RUN_SUMMON ? 1 : 2;  // the Summon list is one column (its rows are where the others' are)
+        final int col = columns == 1 || u < LIST_COLUMN_SPLIT ? 0 : 1;
         targetHintUntil = System.currentTimeMillis() + 8000;
         host.presses().execute(() -> {
             try {
@@ -2351,14 +2369,14 @@ final class FfxMenu extends FrameLayout {
                     DualActivity.press(DualActivity.CROSS);
                     return;
                 }
-                final int target = DualActivity.peek1(LIST_FIRST, 2) + row * 2 + col;
+                final int target = DualActivity.peek1(LIST_FIRST, 2) + row * columns + col;
                 for (int attempt = 0; attempt < 3; ++attempt) {
                     int at = DualActivity.peek1(LIST_CURSOR, 2);
                     if (at == target) break;
-                    int rows = target / 2 - at / 2;
+                    int rows = target / columns - at / columns;
                     for (int k = 0; k < Math.abs(rows) && k < 32; ++k) DualActivity.press(rows > 0 ? DualActivity.DOWN : DualActivity.UP);
                     at = DualActivity.peek1(LIST_CURSOR, 2);
-                    int cols = target % 2 - at % 2;
+                    int cols = target % columns - at % columns;
                     if (cols != 0) DualActivity.press(cols > 0 ? DualActivity.RIGHT : DualActivity.LEFT);
                     Thread.sleep(80);
                 }
@@ -2368,9 +2386,52 @@ final class FfxMenu extends FrameLayout {
         });
     }
 
-    /** Whether a target is being chosen (the battle's last camera is the target one; see CAMERA). */
-    private static boolean choosingTarget() {
-        return DualActivity.peek1(CAMERA, 2) == CAMERA_TARGET;
+    /** Whether the battle waits for this turn's choice (see BATTLE_INPUT_WHO). */
+    private static boolean waitsFor(int turn) {
+        final int who = DualActivity.peek1(BATTLE_INPUT_WHO, 1);
+        return who != NOBODY && who == turn;
+    }
+
+    /** The routine of the battle menu's newest active window (see WINDOWS), or 0 when none is. */
+    private static int topWindow() {
+        final byte[] w = read(WINDOWS, WINDOW_COUNT * WINDOW_SIZE);
+        for (int k = WINDOW_COUNT - 1; k >= 0; --k) {
+            final int o = k * WINDOW_SIZE;
+            if (w.length < o + WINDOW_SIZE || (w[o + WINDOW_STATE] & 0xFF) != WINDOW_ACTIVE) continue;
+            final int run = u32(w, o + WINDOW_RUN);
+            if (run != 0) return run;
+        }
+        return 0;
+    }
+
+    /** A character's name: the party's as this page calls them, the others' (Seymour, the aeons) from the game's own table. */
+    private static String characterName(int ch) {
+        if (ch >= 0 && ch < NAMES.length) return NAMES[ch];
+        if (ch < 0 || ch >= CHARACTERS) return "";
+        return text(read(NAME_TABLE + ch * NAME_SIZE, NAME_SIZE), 0, NAME_SIZE);
+    }
+
+    /** Who a target choice is on, by name (the target set's characters, then its enemies), when it is more than one. */
+    private String targetNames(int set) {
+        final StringBuilder s = new StringBuilder();
+        // the front line in the order of its rows on this page (the battle's slots), then anyone else in the set
+        final byte[] who = read(BATTLE_WHO, 2 * BATTLE_SLOTS);
+        int left = set & ((1 << CHARACTERS) - 1);
+        for (int k = 0; k <= BATTLE_SLOTS; ++k) {
+            for (int ch = 0; ch < CHARACTERS; ++ch) {
+                if ((left & (1 << ch)) == 0 || k < BATTLE_SLOTS && (who.length < 2 * (k + 1) || u16(who, 2 * k) != ch)) continue;
+                left &= ~(1 << ch);
+                final String n = characterName(ch);
+                if (!n.isEmpty()) s.append(s.length() > 0 ? ", " : "").append(n);
+            }
+        }
+        final int at = DualActivity.peek1(ENEMY_PTR, 4);
+        for (int i = 0; i < ENEMY_MAX && TARGET_FIRST_ENEMY + i < 32; ++i) {
+            if ((set & (1 << (TARGET_FIRST_ENEMY + i))) == 0 || at < 0x100000 || at > 0x2000000 - ENEMY_MAX * ENEMY_SIZE) continue;
+            final String n = text(read(at + i * ENEMY_SIZE + ENEMY_NAME, 0x20), 0, 0x20);
+            if (!n.isEmpty()) s.append(s.length() > 0 ? ", " : "").append(n);
+        }
+        return s.toString();
     }
 
     /** The active character's commands as buttons; rebuilt when the turn, the list or the ready state changes. */
@@ -2378,11 +2439,17 @@ final class FfxMenu extends FrameLayout {
         loadBattleNames();
         final boolean ready = DualActivity.peek1(BATTLE_READY, 1) == 4;
         final int turn = DualActivity.peek1(BATTLE_TURN, 1);
-        final boolean listOpen = !ready && DualActivity.peek1(LIST_OPEN, 1) != 0 && DualActivity.peek1(LIST_SHOWN, 1) == LIST_SHOWN_ON;
-        final boolean targeting = !ready && choosingTarget();
-        setBattleView(ready ? VIEW_COMMANDS : targeting ? VIEW_TARGET : listOpen ? VIEW_LIST : VIEW_WAIT);
+        // what the battle waits for: its newest window says which, while the choice is not yet made (the windows stay as they are
+        // through the action). A window this does not know (a list of another kind) shows as a list when a list window is out.
+        final int top = waitsFor(turn) ? topWindow() : 0;
+        final boolean targeting = !ready && top == RUN_TARGET;
+        final boolean listOpen = !ready && !targeting && top != 0 && (top == RUN_LIST || top == RUN_OVERDRIVE || top == RUN_SUMMON
+                || top != RUN_COMMANDS && DualActivity.peek1(LIST_OPEN, 1) != 0 && DualActivity.peek1(LIST_SHOWN, 1) == LIST_SHOWN_ON);
+        final int targetSet = targeting ? DualActivity.peek1(TARGET_SET, 4) : 0;
+        setBattleView(ready ? VIEW_COMMANDS : targeting ? (Integer.bitCount(targetSet) > 1 ? VIEW_TARGET_ALL : VIEW_TARGET)
+                : listOpen ? VIEW_LIST : VIEW_WAIT);
         final boolean odReady = ready && overdriveFull(turn);
-        final boolean odMenu = listOpen && !targeting && DualActivity.peek1(LIST_OPEN, 1) == LIST_OVERDRIVE;
+        final boolean odMenu = listOpen && top == RUN_OVERDRIVE;
         byte[] raw = read(listAt, 32);
         final List<Integer> ids = new ArrayList<>();
         for (int i = 0; i < 16; ++i) {
@@ -2390,19 +2457,22 @@ final class FfxMenu extends FrameLayout {
             if (id == 0xFF || id == 0xFFFF || id == 0) break;
             ids.add(id);
         }
-        String key = turn + ":" + ready + ":" + battleView + ":" + ids + (battleNames != null) + odReady + odMenu;
+        String key = turn + ":" + ready + ":" + battleView + ":" + ids + (battleNames != null) + odReady + odMenu
+                + (battleView == VIEW_TARGET_ALL ? targetSet : 0);
         if (key.equals(battleKey)) return;
         battleKey = key;
-        String who = turn >= 0 && turn < NAMES.length ? NAMES[turn] : "";
+        String who = characterName(turn);
         battleTitle.setText(ready ? who + "'s turn" : odMenu ? "Overdrive: tap it above" : battleView == VIEW_LIST ? "Tap a name above"
                 : battleView == VIEW_TARGET ? "Choose a target: \u25C0 \u25B6, then Confirm" : "Waiting...");
         battleTitle.setTextColor(ready || battleView == VIEW_LIST || battleView == VIEW_TARGET ? GOLD : DIM);
         // while the help line shows (no list or target window in its place) it says whose turn it is, which leaves the commands the
-        // title's room
-        final boolean helpShown = battleView == VIEW_COMMANDS || battleView == VIEW_WAIT;
+        // title's room; for several targets at once it names them
+        final boolean helpShown = battleView == VIEW_COMMANDS || battleView == VIEW_WAIT || battleView == VIEW_TARGET_ALL;
         battleTitle.setVisibility(helpShown ? View.GONE : View.VISIBLE);
-        // (not "the next turn": a battle that turns the target camera off would choose its targets with this showing)
-        if (helpShown) help.setText(ready ? who + "'s turn. Tap a command." : "Waiting...");
+        if (battleView == VIEW_TARGET_ALL) {
+            final String names = targetNames(targetSet);
+            help.setText((names.isEmpty() ? "Several targets" : "Targets: " + names) + ". Confirm, or Back.");
+        } else if (helpShown) help.setText(ready ? who + "'s turn. Tap a command." : "Waiting...");
         battleCommands.removeAllViews();
         if (odMenu) battleCommands.addView(battleButton("▶  Back to commands", RIM, DualActivity.RIGHT),
                 new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 110));
@@ -2468,21 +2538,24 @@ final class FfxMenu extends FrameLayout {
         final byte[] who = read(BATTLE_WHO, 2 * BATTLE_SLOTS);
         final byte[] vals = read(BATTLE_HP, BATTLE_SLOT * BATTLE_SLOTS);
         final int turn = DualActivity.peek1(BATTLE_TURN, 1);
-        boolean[] seen = new boolean[NAMES.length];
+        boolean[] seen = new boolean[CHARACTERS];
         for (int i = 0; i < BATTLE_SLOTS; ++i) {
             final BattleRow c = battleCards[i];
             final int ch = who.length >= 2 * (i + 1) ? u16(who, 2 * i) : -1;
-            // an empty slot repeats a character or holds no character number (fewer than three in the party)
-            if (ch < 0 || ch >= NAMES.length || seen[ch] || vals.length < BATTLE_SLOT * (i + 1)) {
+            // an empty slot repeats a character or holds no character number (fewer than three in the party; 0xFF beside an aeon,
+            // which has the first slot to itself)
+            if (ch < 0 || ch >= CHARACTERS || seen[ch] || vals.length < BATTLE_SLOT * (i + 1)) {
                 c.setVisibility(View.GONE);
                 continue;
             }
             seen[ch] = true;
             c.setVisibility(View.VISIBLE);
-            final int o = ch * CHAR_SIZE, v = i * BATTLE_SLOT;
-            final int hp = u32(vals, v), mp = u32(vals, v + BATTLE_MP), hpMax = u32(chars, o + HP_MAX), mpMax = u32(chars, o + MP_MAX);
-            c.name.setText(NAMES[ch]);
-            c.setFace(art.portraits[ch]);
+            final boolean party = ch < NAMES.length;
+            final byte[] block = party ? chars : read(CHAR_BASE + ch * CHAR_SIZE, CHAR_SIZE);
+            final int o = party ? ch * CHAR_SIZE : 0, v = i * BATTLE_SLOT;
+            final int hp = u32(vals, v), mp = u32(vals, v + BATTLE_MP), hpMax = u32(block, o + HP_MAX), mpMax = u32(block, o + MP_MAX);
+            c.name.setText(characterName(ch));
+            c.setFace(party ? art.portraits[ch] : null);
             c.name.setTextColor(hp == 0 ? KO_COL : ch == turn ? GOLD : TEXT);
             c.hp.setText("HP " + hp + "/" + hpMax);
             c.mp.setText("MP " + mp + "/" + mpMax);
@@ -3051,14 +3124,14 @@ final class FfxMenu extends FrameLayout {
         final int listAt = DualActivity.peek1(BATTLE_LIST, 4) & 0x1FFFFFFF;
         final int prompt = DualActivity.peek1(BATTLE_READY, 1);
         if (prompt == 4 && listAt != 0 && listAt < 0x2000000) lastPromptTick = ticks;
-        // a battle that is already showing goes on while the game is in one (the field state's battle bit), an open list or a target
-        // being chosen, however long: the prompt flag is 0 meanwhile, and long actions (summons, overdrives) go without a prompt for
-        // more than the 15 s. None of these starts a battle by itself.
+        // a battle that is already showing goes on while the game is in one (the field state's battle bit) or waits for the player
+        // in a list or a target, however long: the prompt flag is 0 meanwhile, and long actions (summons, overdrives) go without a
+        // prompt for more than the 15 s. Neither starts a battle by itself.
         else if (prompt == 0 && lastPromptTick >= 0 && ((DualActivity.peek1(FIELD_STATE, 4) & FIELD_BATTLE) != 0
-                || DualActivity.peek1(LIST_OPEN, 1) != 0 || choosingTarget()))
+                || waitsFor(DualActivity.peek1(BATTLE_TURN, 1))))
             lastPromptTick = ticks;
-        // back on the field (half a second of it, in case it blinks during a change of scene): the list and camera marks can stay
-        // after a battle, so the field's own mark ends the panel
+        // back on the field (half a second of it, in case it blinks during a change of scene): the battle's marks can stay after a
+        // battle, so the field's own mark ends the panel
         if (DualActivity.peek1(ON_FIELD, 1) != 0) {
             if (++fieldTicks >= 5) lastPromptTick = -1;
         } else fieldTicks = 0;
