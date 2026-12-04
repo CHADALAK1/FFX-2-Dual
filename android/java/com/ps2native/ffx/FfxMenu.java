@@ -201,6 +201,17 @@ final class FfxMenu extends FrameLayout {
     private String[] battleNames;      // the command table from "Attack": entry k = command 0x3000 + k
     private String battleKey = "";
     private boolean inBattle;
+    // the airship page: shown while the airship's destination menu is open (Airship.java)
+    static final int PAGE_AIRSHIP = 102;  // the airship's destination menu (after PAGE_BATTLE and PAGE_SPHERE)
+    private final LinearLayout airshipPage, airshipList;
+    private final AirshipMap airshipMap;
+    private final android.widget.ScrollView airshipScroll;
+    private final TextView airshipFly;
+    private final List<TextView> airshipRows = new ArrayList<>();
+    private int[] airshipIds = new int[0], airshipKnown;
+    private static final String AIRSHIP_FILE = "airship_list.txt";  // the last list the game built, in the files folder
+    private int airshipRow = -1, airshipDepth = -1, airshipTop = -1;
+    private boolean airshipOpen, airshipBusy;
     private final LinearLayout column, helpBar;
     private View cropWindow;              // see-through: the game's own window shows there (set_second_crop)
     private LinearLayout battleContent;
@@ -533,6 +544,49 @@ final class FfxMenu extends FrameLayout {
         }
         battleContent.addView(pad);
         body.addView(battlePage);
+
+        // the airship page: Spira drawn with the destinations on it, the game's list beside it, and Fly, Input and Search under them
+        airshipPage = page("Airship");
+        ((ViewGroup) airshipPage.getChildAt(0)).getChildAt(0).setOnClickListener(cancel(v -> airshipPress(Airship::back)));
+        LinearLayout airshipBody = new LinearLayout(context);
+        airshipBody.setOrientation(LinearLayout.HORIZONTAL);
+        airshipMap = new AirshipMap(context);
+        airshipMap.setOnPick(this::airshipTap);
+        airshipBody.addView(airshipMap, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.45f));
+        airshipScroll = new android.widget.ScrollView(context);
+        airshipScroll.setVerticalScrollBarEnabled(false);
+        airshipList = new LinearLayout(context);
+        airshipList.setOrientation(LinearLayout.VERTICAL);
+        airshipScroll.addView(airshipList);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        slp.setMargins(12, 0, 0, 0);
+        airshipBody.addView(airshipScroll, slp);
+        airshipPage.addView(airshipBody, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout airshipBar = new LinearLayout(context);
+        airshipBar.setOrientation(LinearLayout.HORIZONTAL);
+        airshipBar.setPadding(0, 10, 0, 0);
+        airshipFly = text("", 19, GOLD, true);
+        TextView input = text("Password", 18, TEXT, true), search = text("Search", 18, TEXT, true);
+        TextView[] airshipButtons = {airshipFly, input, search};
+        for (TextView b : airshipButtons) {
+            b.setGravity(Gravity.CENTER);
+            b.setSingleLine(true);
+            b.setEllipsize(TextUtils.TruncateAt.END);
+            b.setPadding(10, 0, 10, 0);
+            b.setBackground(panel(CMD_TOP, CMD_BOTTOM, b == airshipFly ? GOLD : RIM, 12));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(0, 84, b == airshipFly ? 2f : 1f);
+            blp.setMargins(4, 0, 4, 0);
+            airshipBar.addView(b, blp);
+        }
+        // Fly in the list; in Input and Search the game's X (past Input's messages, or search where the cursor is)
+        airshipFly.setOnClickListener(v -> {
+            if (airshipTop == Airship.TOP_INPUT || airshipTop == Airship.TOP_SEARCH) airshipPress(() -> DualActivity.press(DualActivity.CROSS));
+            else if (airshipRow >= 0) airshipFlyTo(airshipRow);
+        });
+        input.setOnClickListener(tick(v -> airshipPress(() -> Airship.open(Airship.TOP_INPUT))));
+        search.setOnClickListener(tick(v -> airshipPress(() -> Airship.open(Airship.TOP_SEARCH))));
+        airshipPage.addView(airshipBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        body.addView(airshipPage);
 
         // the footer: play time and gil
         LinearLayout footer = new LinearLayout(context);
@@ -2211,6 +2265,8 @@ final class FfxMenu extends FrameLayout {
         configPage.setVisibility(which == CMD_CONFIG ? View.VISIBLE : View.GONE);
         spherePage.setVisibility(which == PAGE_SPHERE ? View.VISIBLE : View.GONE);
         battlePage.setVisibility(which == PAGE_BATTLE ? View.VISIBLE : View.GONE);
+        airshipPage.setVisibility(which == PAGE_AIRSHIP ? View.VISIBLE : View.GONE);
+        if (which == PAGE_AIRSHIP) airshipDepth = -1;  // the help line and list again
         if (which != PAGE_BATTLE) setBattleView(VIEW_COMMANDS);
         battleKey = "";
         lastEquip = lastAbility = lastOverdrive = lastAeon = lastFormation = lastConfig = "";
@@ -2685,6 +2741,14 @@ final class FfxMenu extends FrameLayout {
             show(battle ? PAGE_BATTLE : 0);
         }
         if (battle) refreshBattle(listAt);
+        // the airship's destination menu: its page comes up as the menu opens (and goes as it closes)
+        final Airship.State air = battle ? null : Airship.read();
+        if ((air != null) != airshipOpen) {
+            airshipOpen = air != null;
+            if (airshipOpen) show(PAGE_AIRSHIP);
+            else if (page == PAGE_AIRSHIP) show(0);
+        }
+        if (air != null && page == PAGE_AIRSHIP) refreshAirship(air);
         // the party: all seven blocks in one read
         byte[] chars = read(CHAR_BASE, CHAR_SIZE * NAMES.length);
         if (battle) refreshBattleParty(chars);
@@ -2732,6 +2796,155 @@ final class FfxMenu extends FrameLayout {
             sphereGrid.refreshLive();
             sphereNote.setVisibility(sphereGrid.hasLayout() ? View.GONE : View.VISIBLE);
         }
+    }
+
+    // ------------------------------------------------------------------------------------------------ the airship page
+
+    /** The list, the map and the help line as the game's destination menu is now. */
+    private void refreshAirship(Airship.State s) {
+        // the game builds its list when List is first chosen: until then, the last list it built
+        if (s.ids.length > 0 && !java.util.Arrays.equals(s.ids, airshipKnown())) saveAirshipKnown(s.ids);
+        final int[] ids = s.ids.length > 0 ? s.ids : airshipKnown();
+        if (!java.util.Arrays.equals(ids, airshipIds) || airshipRows.isEmpty()) {
+            airshipIds = ids;
+            airshipList.removeAllViews();
+            airshipRows.clear();
+            final boolean none = ids.length == 0;  // no list known yet: one row that opens the game's
+            for (int i = 0; i < Math.max(1, ids.length); ++i) {
+                final int row = i;
+                TextView t = text(none ? "Show the destinations" : airshipName(ids[i]), 17, none ? GOLD : TEXT, true);
+                t.setGravity(Gravity.CENTER_VERTICAL);
+                t.setSingleLine(true);
+                t.setEllipsize(TextUtils.TruncateAt.END);
+                t.setPadding(18, 0, 10, 0);
+                t.setOnClickListener(none ? tick(v -> airshipPress(Airship::toList)) : v -> airshipTap(row));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 58);
+                lp.setMargins(0, 3, 0, 3);
+                airshipList.addView(t, lp);
+                airshipRows.add(t);
+            }
+            airshipRow = -2;  // style every row again
+            airshipDepth = -1;  // and the help line
+        }
+        final int row = Airship.row(s);
+        if (row != airshipRow) {
+            for (int i = 0; i < airshipRows.size(); ++i) {
+                TextView t = airshipRows.get(i);
+                t.setBackground(i == row ? panel(Color.rgb(120, 96, 40), Color.rgb(66, 50, 18), GOLD, 10) : panel(PANEL_TOP, PANEL_BOTTOM, RIM, 10));
+                if (ids.length > 0) t.setTextColor(i == row ? GOLD : TEXT);
+            }
+            if (row >= 0 && row < airshipRows.size()) {
+                final View v = airshipRows.get(row);
+                airshipScroll.post(() -> airshipScroll.smoothScrollTo(0, Math.max(0, v.getTop() - (airshipScroll.getHeight() - v.getHeight()) / 2)));
+            }
+            airshipRow = row;
+        }
+        final boolean have = row >= 0 && row < ids.length;
+        final String fly = s.top == Airship.TOP_INPUT ? "OK" : s.top == Airship.TOP_SEARCH ? "Search here"
+                : have ? "Fly to " + airshipName(ids[row]) : "Fly";
+        if (!fly.contentEquals(airshipFly.getText())) {
+            airshipFly.setText(fly);
+            airshipFly.setAlpha(have || s.top == Airship.TOP_INPUT || s.top == Airship.TOP_SEARCH ? 1f : 0.45f);
+        }
+        airshipMap.set(ids, row, s.route, s.fromX, s.fromZ, s.markX, s.markZ);
+        if (s.depth != airshipDepth || s.top != airshipTop) {
+            airshipDepth = s.depth;
+            airshipTop = s.top;
+            if (!airshipBusy) help.setText(s.depth == 0 ? (ids.length == 0 ? "Tap Show the destinations to open the game's list."
+                    : "Tap a destination to see the way there on the main screen.")
+                    : s.depth == 2 ? "Proceed? Tap Fly to go, or Back."
+                    : s.top == Airship.TOP_INPUT ? "Tap OK past the message; the keyboard comes up here."
+                    : s.top == Airship.TOP_SEARCH ? "Move the main screen's cursor, then tap Search here."
+                    : "Tap it again (or Fly) to go there, or tap another destination.");
+        }
+    }
+
+    private static String airshipName(int id) {
+        Airship.Place p = Airship.place(id);
+        return p != null ? p.name : "Place " + id;
+    }
+
+    /** The destination list the game built last (on any save): shown until it builds it again as List is chosen. */
+    private int[] airshipKnown() {
+        if (airshipKnown != null) return airshipKnown;
+        airshipKnown = new int[0];
+        java.io.File f = new java.io.File(getContext().getExternalFilesDir(null), AIRSHIP_FILE);
+        if (!f.exists()) return airshipKnown;
+        try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f))) {
+            final String line = r.readLine();
+            if (line != null && !line.trim().isEmpty()) {
+                String[] parts = line.trim().split(",");
+                int[] ids = new int[parts.length];
+                for (int i = 0; i < parts.length; ++i) ids[i] = Integer.parseInt(parts[i].trim());
+                airshipKnown = ids;
+            }
+        } catch (java.io.IOException | NumberFormatException ignored) {
+        }
+        return airshipKnown;
+    }
+
+    private void saveAirshipKnown(int[] ids) {
+        airshipKnown = ids.clone();
+        StringBuilder b = new StringBuilder();
+        for (int id : ids) b.append(b.length() > 0 ? "," : "").append(id);
+        try (java.io.FileWriter w = new java.io.FileWriter(new java.io.File(getContext().getExternalFilesDir(null), AIRSHIP_FILE))) {
+            w.write(b.append('\n').toString());
+        } catch (java.io.IOException ignored) {
+        }
+    }
+
+    /** A destination tapped (on the map or in the list): the game's cursor goes there; tapped again, the airship flies. */
+    private void airshipTap(int row) {
+        if (airshipBusy || row < 0 || row >= airshipIds.length) return;
+        final int id = airshipIds[row];
+        if (row == airshipRow) airshipFlyTo(row);
+        else airshipRun(() -> Airship.select(id), null);
+    }
+
+    private void airshipFlyTo(int row) {
+        if (airshipBusy || row < 0 || row >= airshipIds.length) return;
+        final int id = airshipIds[row];
+        airshipRun(() -> Airship.fly(id), "Flying to " + airshipName(id) + "...");
+    }
+
+    interface Presses {
+        void run() throws InterruptedException;
+    }
+
+    /** Presses for the airship's menu: null when they did what they were for, else what went wrong. */
+    interface AirshipTask {
+        String run() throws InterruptedException;
+    }
+
+    private void airshipPress(Presses p) {
+        airshipRun(() -> {
+            p.run();
+            return null;
+        }, null);
+    }
+
+    /** Presses for the airship's menu, one set at a time, with `doing` on the help line meanwhile (null: leave it). What went wrong
+     *  stays on the help line until the menu moves on. */
+    private void airshipRun(AirshipTask task, String doing) {
+        if (airshipBusy) return;
+        airshipBusy = true;
+        if (doing != null) help.setText(doing);
+        host.presses().execute(() -> {
+            String failed;
+            try {
+                failed = task.run();
+            } catch (InterruptedException e) {
+                failed = null;
+            }
+            final String text = failed;
+            post(() -> {
+                airshipBusy = false;
+                if (text != null) {
+                    gameSound(SOUND_ERROR);
+                    help.setText(text);
+                } else if (doing == null) airshipDepth = -1;  // the help line again (a fly keeps its line until the menu closes)
+            });
+        });
     }
 
     private void refreshItems() {

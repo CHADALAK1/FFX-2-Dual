@@ -503,7 +503,8 @@ public class DualActivity extends SDLActivity {
         }
 
         // When the logo page shows: on the title screens at once; in a cutscene once the player has had no control for 2 s (a door,
-        // a chest or a few words with someone pass without it); while a film plays (the video decoder had work in the last second).
+        // a chest or a few words with someone pass without it), except while the airship's destination menu is open (it has its own
+        // page); while a film plays (the video decoder had work in the last second).
         // It goes 0.3 s after none of that holds any more (a cutscene can hand control back for a moment). The game's own menu
         // comes first, except on the title screens: there it stays on the main screen (the load screen is a menu too).
         private static final long CUTSCENE_MS = 2000, FILM_MS = 1000, LEAVE_MS = 300;
@@ -526,6 +527,8 @@ public class DualActivity extends SDLActivity {
             } else waitsSince = -1;
             if (keepMenuUp) return true;
             if (menuOpen) return false;
+            // the airship's destination menu takes the player's control away too, but it has its own page here
+            if (Airship.block() >= 0) return false;
             return now - filmSeen < FILM_MS || (waitsSince >= 0 && now - waitsSince >= CUTSCENE_MS);
         }
 
