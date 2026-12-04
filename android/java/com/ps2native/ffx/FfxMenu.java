@@ -461,7 +461,10 @@ final class FfxMenu extends FrameLayout {
         sphereMove.setVisibility(View.GONE);
         sphereOther.setVisibility(View.GONE);
         sphereOther.setOnClickListener(tick(v -> showSphereChoices(true)));
-        sphereCopy.setOnClickListener(tick(v -> copyGridArt()));
+        sphereCopy.setOnClickListener(tick(v -> {
+            if (art.backgroundFixed()) copyPortraits();
+            else copyGridArt();
+        }));
         sphereActivate.setOnClickListener(tick(v -> sphereAction(true)));
         sphereMove.setOnClickListener(tick(v -> sphereAction(false)));
         useGrid.setOnClickListener(v -> {
@@ -1059,7 +1062,11 @@ final class FfxMenu extends FrameLayout {
         sphereOther.setVisibility(View.GONE);
         showSphereChoices(false);
         sphereGrid.preview(-1, null);
-        sphereCopy.setVisibility(node < 0 && !busy && sphereGrid.hasLayout() && !art.backgroundFixed() ? View.VISIBLE : View.GONE);
+        // with the player's own background in place only the portraits are copied, and only when someone has none
+        final boolean copyAll = !art.backgroundFixed();
+        sphereCopy.setText(copyAll ? "Copy the game's art" : "Copy portraits");
+        sphereCopy.setVisibility(node < 0 && !busy && sphereGrid.hasLayout() && (copyAll || missingPortraits().length > 0)
+                ? View.VISIBLE : View.GONE);
         if (node < 0 || busy || !sphereGrid.hasLayout() || !joined(statusChar)) return;
         if (!specialsFor(node).isEmpty()) sphereOther.setVisibility(View.VISIBLE);
         loadItemTable();  // for the sphere's name
@@ -1156,6 +1163,39 @@ final class FfxMenu extends FrameLayout {
                 updateSphereButtons(sphereGrid.picked());
             });
         });
+    }
+
+    /** The portraits still missing: the game's grid opens on each of those characters in turn while GridArt copies them. */
+    private void copyPortraits() {
+        final int[] who = missingPortraits();
+        if (busy || !sphereGrid.hasLayout() || who.length == 0) return;
+        busy = true;
+        sphereCopy.setVisibility(View.GONE);
+        help.setText("Copying portraits from the game's Sphere Grid...");
+        host.presses().execute(() -> {
+            String failed;
+            try {
+                failed = SphereActions.copyPortraits(sphereGrid, art, who);
+            } catch (InterruptedException e) {
+                failed = "";
+            }
+            final String text = failed;
+            post(() -> {
+                busy = false;
+                StringBuilder still = new StringBuilder();
+                for (int k : missingPortraits()) still.append(still.length() == 0 ? "" : ", ").append(NAMES[k]);
+                help.setText(text != null ? text : still.length() > 0 ? "No portrait copied for " + still + "." : "Portraits copied.");
+                updateSphereButtons(sphereGrid.picked());
+            });
+        });
+    }
+
+    /** Characters in the party without a portrait yet. */
+    private int[] missingPortraits() {
+        int[] out = new int[NAMES.length];
+        int n = 0;
+        for (int k = 0; k < NAMES.length; ++k) if (joined(k) && art.portraits[k] == null) out[n++] = k;
+        return java.util.Arrays.copyOf(out, n);
     }
 
     /** A bit per character in the party (for the Friend Sphere). */
@@ -2156,6 +2196,7 @@ final class FfxMenu extends FrameLayout {
             rebuildTabs(sphereTabs);
             sphereGrid.refreshLive();
             sphereGrid.setWho(statusChar);
+            updateSphereButtons(sphereGrid.picked());  // who is in the party now (Copy portraits)
         }
         if (which != CMD_ITEM) {
             itemSelected = -1;

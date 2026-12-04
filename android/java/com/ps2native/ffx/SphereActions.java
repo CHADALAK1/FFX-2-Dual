@@ -374,6 +374,35 @@ final class SphereActions {
         }
     }
 
+    /**
+     * Opens the game's grid on each character in `who` in turn (R1 goes to the next character's grid) and stays until GridArt has
+     * copied the portrait from the grid's panel: for those who joined after the art was copied, or whose grid the game has not shown
+     * (the map's own Activate and Move do not open it). Returns null when done, otherwise a message.
+     */
+    static String copyPortraits(SphereGridView g, GridArt art, int[] who) throws InterruptedException {
+        if (who.length == 0) return null;
+        final int base = openGrid(g, who[0]);
+        if (base < 0) {
+            closeMenu();
+            return "The Sphere Grid could not be opened right now.";
+        }
+        try {
+            for (int k : who) {
+                for (int n = 0; n < 7 && peek(base + GridArt.GRID_WHO, 1) != k; ++n) {
+                    DualActivity.press(DualActivity.R1);
+                    Thread.sleep(700);
+                }
+                if (peek(base + GridArt.GRID_WHO, 1) != k) continue;
+                waitForShot(art);
+                Thread.sleep(600);
+                waitForShot(art);  // a second look, in case the first was taken while the portrait changed over
+            }
+            return null;
+        } finally {
+            closeGrid(base);
+        }
+    }
+
     /** Until GridArt has taken and looked at another picture (the camera has settled), at most 4 s. */
     private static void waitForShot(GridArt art) throws InterruptedException {
         final int before = art.shots();
