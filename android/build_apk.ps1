@@ -36,8 +36,9 @@ New-Item -ItemType Directory -Force "$out\classes", "$out\dex", "$out\apk\lib\ar
 Write-Host '== Java: SDL glue'
 $java = @(Get-ChildItem "$Sdl\android-project\app\src\main\java\org\libsdl\app\*.java") + @(Get-ChildItem -Recurse "$PSScriptRoot\java" -Filter *.java) | ForEach-Object FullName
 Invoke-Tool "$Jdk\bin\javac.exe" (@('-nowarn', '--release', '11', '-classpath', $jar, '-d', "$out\classes") + $java)
-$classes = Get-ChildItem -Recurse "$out\classes" -Filter *.class | ForEach-Object FullName
-Invoke-Tool "$bt\d8.bat" (@('--release', '--min-api', '33', '--lib', $jar, '--output', "$out\dex") + $classes)
+# one jar for d8: a list of every class file outgrows cmd's command line
+Invoke-Tool "$Jdk\bin\jar.exe" @('--create', '--file', "$out\classes.jar", '-C', "$out\classes", '.')
+Invoke-Tool "$bt\d8.bat" @('--release', '--min-api', '33', '--lib', $jar, '--output', "$out\dex", "$out\classes.jar")
 
 Write-Host '== manifest and resources'
 Invoke-Tool "$bt\aapt2.exe" @('link', '-o', "$out\base.apk", '-I', $jar, '--manifest', "$PSScriptRoot\AndroidManifest.xml",

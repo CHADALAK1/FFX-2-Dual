@@ -212,6 +212,16 @@ final class FfxMenu extends FrameLayout {
     private static final String AIRSHIP_FILE = "airship_list.txt";  // the last list the game built, in the files folder
     private int airshipRow = -1, airshipDepth = -1, airshipTop = -1;
     private boolean airshipOpen, airshipBusy;
+    // the checklist (Checklist.java), in place of the list when Checklist is tapped: a row per thing to get, which picks its destination
+    private final android.widget.ScrollView checkScroll;
+    private final LinearLayout checkList;
+    private final TextView checkToggle;
+    private final List<View> checkRows = new ArrayList<>();  // the rows that pick a destination, and theirs
+    private final List<Integer> checkRowPlace = new ArrayList<>();
+    private List<Checklist.Section> checkData;
+    private String checkKey = "";
+    private int checkTick = -100, checkSel = -2;
+    private boolean checkOn;
     // the blitzball page: shown while a match is on (Blitz.java)
     static final int PAGE_BLITZ = 103;
     private final LinearLayout blitzPage;
@@ -569,13 +579,23 @@ final class FfxMenu extends FrameLayout {
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         slp.setMargins(12, 0, 0, 0);
         airshipBody.addView(airshipScroll, slp);
+        checkScroll = new android.widget.ScrollView(context);
+        checkScroll.setVerticalScrollBarEnabled(false);
+        checkList = new LinearLayout(context);
+        checkList.setOrientation(LinearLayout.VERTICAL);
+        checkScroll.addView(checkList);
+        checkScroll.setVisibility(View.GONE);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.6f);
+        clp.setMargins(12, 0, 0, 0);
+        airshipBody.addView(checkScroll, clp);
         airshipPage.addView(airshipBody, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         LinearLayout airshipBar = new LinearLayout(context);
         airshipBar.setOrientation(LinearLayout.HORIZONTAL);
         airshipBar.setPadding(0, 10, 0, 0);
         airshipFly = text("", 19, GOLD, true);
         TextView input = text("Password", 18, TEXT, true), search = text("Search", 18, TEXT, true);
-        TextView[] airshipButtons = {airshipFly, input, search};
+        checkToggle = text("Checklist", 18, TEXT, true);
+        TextView[] airshipButtons = {airshipFly, input, search, checkToggle};
         for (TextView b : airshipButtons) {
             b.setGravity(Gravity.CENTER);
             b.setSingleLine(true);
@@ -593,6 +613,7 @@ final class FfxMenu extends FrameLayout {
         });
         input.setOnClickListener(tick(v -> airshipPress(() -> Airship.open(Airship.TOP_INPUT))));
         search.setOnClickListener(tick(v -> airshipPress(() -> Airship.open(Airship.TOP_SEARCH))));
+        checkToggle.setOnClickListener(tick(v -> setChecklist(!checkOn)));
         airshipPage.addView(airshipBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         body.addView(airshipPage);
 
@@ -2965,13 +2986,119 @@ final class FfxMenu extends FrameLayout {
         if (s.depth != airshipDepth || s.top != airshipTop) {
             airshipDepth = s.depth;
             airshipTop = s.top;
-            if (!airshipBusy) help.setText(s.depth == 0 ? (ids.length == 0 ? "Tap Show the destinations to open the game's list."
+            final boolean listing = s.top != Airship.TOP_INPUT && s.top != Airship.TOP_SEARCH;
+            if (!airshipBusy) help.setText(checkOn && s.depth < 2 && listing ? "Tap a thing to pick its destination; tap it again to fly."
+                    : s.depth == 0 ? (ids.length == 0 ? "Tap Show the destinations to open the game's list."
                     : "Tap a destination to see the way there on the main screen.")
                     : s.depth == 2 ? "Proceed? Tap Fly to go, or Back."
                     : s.top == Airship.TOP_INPUT ? "Tap OK past the message; the keyboard comes up here."
                     : s.top == Airship.TOP_SEARCH ? "Move the main screen's cursor, then tap Search here."
                     : "Tap it again (or Fly) to go there, or tap another destination.");
         }
+        if (checkOn) refreshChecklist(ids, row);
+    }
+
+    // ------------------------------------------------------------------------------------------------ the checklist
+
+    /** The checklist in place of the destination list (the map narrower beside it), or the list again (List). */
+    private void setChecklist(boolean on) {
+        checkOn = on;
+        airshipScroll.setVisibility(on ? View.GONE : View.VISIBLE);
+        checkScroll.setVisibility(on ? View.VISIBLE : View.GONE);
+        ((LinearLayout.LayoutParams) airshipMap.getLayoutParams()).weight = on ? 1f : 1.45f;
+        airshipMap.requestLayout();
+        checkToggle.setText(on ? "List" : "Checklist");
+        checkTick = -100;  // read the save now
+        checkKey = "";
+        airshipDepth = -1;  // and the help line again
+    }
+
+    /** What the save holds, read every 2 s (the rows built again when it changes); the rows of the destination the game's cursor is
+     *  on are lit. */
+    private void refreshChecklist(int[] ids, int row) {
+        if (checkData == null || ticks - checkTick >= 20) {
+            checkTick = ticks;
+            final List<Checklist.Section> data = Checklist.read();
+            if (data != null) checkData = data;
+        }
+        if (checkData == null) return;
+        final String key = Checklist.key(checkData) + java.util.Arrays.toString(ids);
+        if (!key.equals(checkKey)) {
+            checkKey = key;
+            buildChecklist(ids);
+            checkSel = -2;
+        }
+        final int sel = row >= 0 && row < ids.length ? ids[row] : -1;
+        if (sel != checkSel) {
+            checkSel = sel;
+            for (int i = 0; i < checkRows.size(); ++i) {
+                final boolean lit = checkRowPlace.get(i) == sel;
+                checkRows.get(i).setBackground(lit ? panel(Color.rgb(120, 96, 40), Color.rgb(66, 50, 18), GOLD, 10) : panel(PANEL_TOP, PANEL_BOTTOM, RIM, 10));
+            }
+        }
+    }
+
+    private void buildChecklist(int[] ids) {
+        checkList.removeAllViews();
+        checkRows.clear();
+        checkRowPlace.clear();
+        boolean first = true;
+        for (Checklist.Section s : checkData) {
+            LinearLayout head = new LinearLayout(getContext());
+            head.setOrientation(LinearLayout.HORIZONTAL);
+            head.setGravity(Gravity.BOTTOM);
+            head.setPadding(8, first ? 2 : 24, 8, 6);
+            first = false;
+            head.addView(text(s.title, 18, GOLD, true), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            head.addView(text(s.progress, 14, DIM, false));
+            checkList.addView(head);
+            for (Checklist.Item it : s.items) {
+                final boolean open = !it.done && !it.gone;
+                final int place = open ? checkPlace(it.places, ids) : -1;
+                LinearLayout r = new LinearLayout(getContext());
+                r.setOrientation(LinearLayout.VERTICAL);
+                r.setPadding(16, 8, 14, 10);
+                LinearLayout top = new LinearLayout(getContext());
+                top.setOrientation(LinearLayout.HORIZONTAL);
+                top.setGravity(Gravity.CENTER_VERTICAL);
+                TextView title = text((it.done ? "\u2713  " : it.gone ? "\u2717  " : "") + it.title, 15.5f, it.done ? HP_COL : it.gone ? KO_COL : TEXT, true);
+                top.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                if (open && it.places.length > 0) {
+                    TextView where = text(place >= 0 ? airshipName(place) : "Not in the list yet", 13.5f, place >= 0 ? GOLD : DIM, true);
+                    where.setSingleLine(true);
+                    where.setPadding(12, 0, 0, 0);
+                    top.addView(where);
+                }
+                r.addView(top);
+                if (!it.done && !it.how.isEmpty()) r.addView(text(it.how, 13.5f, DIM, false));
+                r.setBackground(open ? panel(PANEL_TOP, PANEL_BOTTOM, RIM, 10) : panel(Color.rgb(26, 32, 80), Color.rgb(12, 14, 42), Color.rgb(96, 104, 160), 10));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.setMargins(0, 3, 0, 3);
+                checkList.addView(r, lp);
+                if (place >= 0) {
+                    r.setOnClickListener(v -> checkTap(place));
+                    checkRows.add(r);
+                    checkRowPlace.add(place);
+                }
+            }
+        }
+    }
+
+    /** The first of `places` in the airship's list (any of them while no list is known yet), else -1. */
+    private static int checkPlace(int[] places, int[] ids) {
+        for (int p : places) for (int id : ids) if (id == p) return p;
+        return ids.length == 0 && places.length > 0 ? places[0] : -1;
+    }
+
+    /** A thing's row tapped: the game's cursor to its destination, or (on it already) the airship flies there. */
+    private void checkTap(int place) {
+        for (int i = 0; i < airshipIds.length; ++i) {
+            if (airshipIds[i] == place) {
+                airshipTap(i);
+                return;
+            }
+        }
+        airshipRun(() -> Airship.select(place), null);
     }
 
     private static String airshipName(int id) {
