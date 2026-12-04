@@ -72,11 +72,19 @@ extern "C" int SDL_main(int, char **) {
         std::fclose(env);
     }
 
+    // PS2_MEMCARD=<file> in env.txt: another memory card than game.ps2 (a test that must leave the player's card alone, such as a replay
+    // with the recording's own copy of the card, run_*.inputs.ps2). PS2_REPLAY=<file>: plays a recording back (docs/replay.md) instead of
+    // taking the controller.
+    const char *card = std::getenv("PS2_MEMCARD");
     // misses.txt: each address the build has no code for (it runs in the interpreter here), one a line in entries.txt's format, so the
     // next build can translate it (add the lines to games/<name>/entries.txt).
     std::vector<std::string> args = {
-        "ps2run", "--disc", disc, "--fullscreen", "--game-dir", files, "--memcard", files + "/game.ps2", "--misses", files + "/misses.txt",
+        "ps2run", "--disc", disc, "--fullscreen", "--game-dir", files, "--memcard", card && *card ? std::string(card) : files + "/game.ps2", "--misses", files + "/misses.txt",
     };
+    if (const char *replay = std::getenv("PS2_REPLAY"); replay && *replay) {
+        args.push_back("--replay");
+        args.push_back(replay);
+    }
     std::vector<char *> argv;
     for (std::string &a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
