@@ -1443,8 +1443,8 @@ final class FfxMenu extends FrameLayout {
     }
 
     /**
-     * Activate: the node is next to where the chosen character stands, not yet theirs, and a sphere for it is held. Move here: there is
-     * a way to it (not through locks); the S.LV shown counts the nodes on the way they have not activated (the game decides in the end).
+     * Activate: the node is where the chosen character stands or next to it, not yet theirs, and a sphere for it is held. Move here:
+     * there is a way to it (not through locks); the S.LV shown counts the nodes on the way they have not activated (the game decides).
      */
     private void updateSphereButtons(int node) {
         refreshSphereStats();  // the sphere the node takes, lit
@@ -1462,7 +1462,7 @@ final class FfxMenu extends FrameLayout {
         if (!specialsFor(node).isEmpty()) sphereOther.setVisibility(View.VISIBLE);
         loadItemTable();  // for the sphere's name
         final int who = statusChar, at = sphereGrid.position(who), t = sphereGrid.type(node), bit = 1 << who;
-        if ((sphereGrid.activatedBits(node) & bit) == 0 && SphereActions.linked(sphereGrid, at, node)) {
+        if ((sphereGrid.activatedBits(node) & bit) == 0 && (node == at || SphereActions.linked(sphereGrid, at, node))) {
             int sphere = SphereActions.sphereFor(t), have = sphere == 0 ? 0 : itemCount(sphere);
             if (have > 0) {
                 activateSphere = sphere;

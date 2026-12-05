@@ -124,7 +124,8 @@ final class SphereActions {
      */
     static String activateDirect(SphereGridView g, int who, int node, int sphere) throws InterruptedException {
         final int bit = 1 << who, at = g.position(who), type = g.type(node);
-        if (!linked(g, at, node)) return "That node is not next to where they stand.";
+        // the node they stand on, or one linked to it (the game's Use takes both)
+        if (node != at && !linked(g, at, node)) return "That node is not next to where they stand.";
         if (sphereFor(type) != sphere) return "That sphere does not fit that node.";
         if (!isLock(type) && (g.activatedBits(node) & bit) != 0) return "Already activated.";
         final int slot = itemSlot(sphere), count = slot < 0 ? 0 : DualActivity.peek1(FfxMenu.INV_COUNTS + slot, 1);
