@@ -48,6 +48,12 @@ override HAS_MIP: bool = false;
 // Adreno 740, on every shape and whether a shape took them or not: the battle transition's batch of 1856 lines ran in 20.8 ms with them and
 // in 8.8 ms without (the same pixels).
 override DEC_ONLY: bool = false;
+// DEC_ONLY's build for batches that read pictures the GS drew at SCALE > 1 (gpu.cpp, plan_decodes): such a texture has a decoded copy with every
+// sample of every texel (setup word 24 with bit 31 set, dec_sample), and this build reads it the way the general path reads the texels in place
+// with their samples (the sample of the pixel, sample_upscaled, sample_scaled), so the pixels are the same as with that path. The plain DEC_ONLY
+// build stays as it was for every other batch. FFX's battle transition at 2x: the two full-screen sprites that lay the last picture over the
+// new one took 12.2 ms on the general path (0.5 ms at 1x, where the copy is decoded and DEC_ONLY draws them).
+override DEC_SAMPLES: bool = false;
 
 // Where a*b+c is fused into one rounding differs between shader compilers: FXC and the graphics drivers fuse their own way and
 // Microsoft's DXC another, which moved a colour or a texel position by the last bit on a few pixels (docs/speed.md, section DXC).
@@ -874,6 +880,13 @@ fn bilinear_sub(s: Setup, u: f32, v: f32) -> vec4<f32> {
     return lerp4(top, bottom, fy);
 }
 
+// bilinear_sub's sum from the four texels it reads (top left, top right, bottom left, bottom right)
+fn bilinear4(c00: u32, c10: u32, c01: u32, c11: u32, fx: f32, fy: f32) -> vec4<f32> {
+    let top = lerp4(unpack4(c00), unpack4(c10), fx);
+    let bottom = lerp4(unpack4(c01), unpack4(c11), fx);
+    return lerp4(top, bottom, fy);
+}
+
 // The console's bilinear filter spreads over one console texel each way (a tent of half-width 1); on the inner grid that tent is
 // exactly the sum of inner-grid bilinear reads at offsets m = -(SCALE-1)..SCALE-1 inner texels, weighted (SCALE - |m|) per axis
 // (the tent is linear between multiples of 1/SCALE). So the copy keeps the inner resolution and the blur the game asked for: a
@@ -885,6 +898,99 @@ fn sample_scaled(s: Setup, uin: f32, vin: f32) -> u32 {
     }
     let u = uin * nf - 0.5;
     let v = vin * nf - 0.5;
+    // At SCALE 2 the nine bilinear reads below cover a 4 x 4 block of inner texels: read once each, that is 16 reads instead of 36. The
+    // sums are the loop's, in its order, so the pixels are the same (FFX's battle transition: 4.7 ms less on the Adreno 740 in its
+    // heaviest picture, then still drawn in mixed batches). The block is whole unless u or v is so large that a step of 1 is lost in
+    // the rounding; the loop then reads.
+    if (SCALE == 2u) {
+        let ua = u + f32(-1);
+        let uc = u + f32(1);
+        let va = v + f32(-1);
+        let vc = v + f32(1);
+        let xa = i32(floor(ua));
+        let xb = i32(floor(u));
+        let xc = i32(floor(uc));
+        let ya = i32(floor(va));
+        let yb = i32(floor(v));
+        let yc = i32(floor(vc));
+        if (xa == xb - 1 && xc == xb + 1 && ya == yb - 1 && yc == yb + 1) {
+            let fxa = ua - f32(xa);
+            let fxb = u - f32(xb);
+            let fxc = uc - f32(xc);
+            let fya = va - f32(ya);
+            let fyb = v - f32(yb);
+            let fyc = vc - f32(yc);
+            var t00: u32; var t10: u32; var t20: u32; var t30: u32;
+            var t01: u32; var t11: u32; var t21: u32; var t31: u32;
+            var t02: u32; var t12: u32; var t22: u32; var t32: u32;
+            var t03: u32; var t13: u32; var t23: u32; var t33: u32;
+            // A copy with every sample is a picture at the inner resolution, rows of 2^tw * SCALE words (dec_sample): where no texel of the
+            // block wraps or is clamped (texel_x and texel_y give it back unchanged) its 16 reads are at fixed steps from the first.
+            var direct = false;
+            if (is_samples(s) && xa >= 0 && ya >= 0) {
+                let mu = mode(s, 24u, 2u);
+                let mv = mode(s, 26u, 2u);
+                let lou = select(0u, s.minu, mu == 2u);
+                let hiu = select((1u << s.tw) - 1u, s.maxu, mu == 2u);
+                let lov = select(0u, s.minv, mv == 2u);
+                let hiv = select((1u << s.th) - 1u, s.maxv, mv == 2u);
+                direct = mu != 3u && mv != 3u && u32(xa) / SCALE >= lou && u32(xc + 1) / SCALE <= hiu && u32(ya) / SCALE >= lov && u32(yc + 1) / SCALE <= hiv;
+            }
+            if (direct) {
+                let w = (1u << s.tw) * SCALE;
+                let r0 = (s.dec & 0x0FFFFFFFu) + u32(ya) * w + u32(xa);
+                let r1 = r0 + w;
+                let r2 = r1 + w;
+                let r3 = r2 + w;
+                let last = arrayLength(&decoded) - 1u;
+                t00 = decoded[min(r0, last)];
+                t10 = decoded[min(r0 + 1u, last)];
+                t20 = decoded[min(r0 + 2u, last)];
+                t30 = decoded[min(r0 + 3u, last)];
+                t01 = decoded[min(r1, last)];
+                t11 = decoded[min(r1 + 1u, last)];
+                t21 = decoded[min(r1 + 2u, last)];
+                t31 = decoded[min(r1 + 3u, last)];
+                t02 = decoded[min(r2, last)];
+                t12 = decoded[min(r2 + 1u, last)];
+                t22 = decoded[min(r2 + 2u, last)];
+                t32 = decoded[min(r2 + 3u, last)];
+                t03 = decoded[min(r3, last)];
+                t13 = decoded[min(r3 + 1u, last)];
+                t23 = decoded[min(r3 + 2u, last)];
+                t33 = decoded[min(r3 + 3u, last)];
+            } else {
+                t00 = fetch_sub(s, xa, ya);
+                t10 = fetch_sub(s, xb, ya);
+                t20 = fetch_sub(s, xc, ya);
+                t30 = fetch_sub(s, xc + 1, ya);
+                t01 = fetch_sub(s, xa, yb);
+                t11 = fetch_sub(s, xb, yb);
+                t21 = fetch_sub(s, xc, yb);
+                t31 = fetch_sub(s, xc + 1, yb);
+                t02 = fetch_sub(s, xa, yc);
+                t12 = fetch_sub(s, xb, yc);
+                t22 = fetch_sub(s, xc, yc);
+                t32 = fetch_sub(s, xc + 1, yc);
+                t03 = fetch_sub(s, xa, yc + 1);
+                t13 = fetch_sub(s, xb, yc + 1);
+                t23 = fetch_sub(s, xc, yc + 1);
+                t33 = fetch_sub(s, xc + 1, yc + 1);
+            }
+            var a = vec4<f32>(0.0);
+            a = a + f32(1) * bilinear4(t00, t10, t01, t11, fxa, fya);
+            a = a + f32(2) * bilinear4(t10, t20, t11, t21, fxb, fya);
+            a = a + f32(1) * bilinear4(t20, t30, t21, t31, fxc, fya);
+            a = a + f32(2) * bilinear4(t01, t11, t02, t12, fxa, fyb);
+            a = a + f32(4) * bilinear4(t11, t21, t12, t22, fxb, fyb);
+            a = a + f32(2) * bilinear4(t21, t31, t22, t32, fxc, fyb);
+            a = a + f32(1) * bilinear4(t02, t12, t03, t13, fxa, fyc);
+            a = a + f32(2) * bilinear4(t12, t22, t13, t23, fxb, fyc);
+            a = a + f32(1) * bilinear4(t22, t32, t23, t33, fxc, fyc);
+            let q = vec4<u32>(clamp(a / f32(16) + vec4<f32>(0.5), vec4<f32>(0.0), vec4<f32>(255.0)));
+            return q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
+        }
+    }
     let n = i32(SCALE);
     var acc = vec4<f32>(0.0);
     for (var my = 1 - n; my < n; my = my + 1) {
@@ -909,8 +1015,25 @@ fn fetch(s: Setup, xi: i32, yi: i32, k: u32) -> u32 {
     return fetch_at(s, texel_x(s, xi), texel_y(s, yi), k);
 }
 
+// Texel (x, y)'s sample k in a decoded copy with every sample (DEC_SAMPLES): rows of samples, SCALE of them per row of texels, each
+// 2^tw * SCALE words long (the decode entry point writes them in that order).
+fn dec_sample(s: Setup, x: u32, y: u32, k: u32) -> u32 {
+    let base = s.dec & 0x0FFFFFFFu;
+    let ky = k / SCALE;
+    let at = base + (((y * SCALE + ky) << s.tw) + x) * SCALE + (k - ky * SCALE);
+    return decoded[min(at, arrayLength(&decoded) - 1u)];
+}
+
+fn is_samples(s: Setup) -> bool {
+    return DEC_SAMPLES && s.dec != 0xFFFFFFFFu && (s.dec & 0x80000000u) != 0u;
+}
+
 fn fetch_at(s: Setup, x: u32, y: u32, k: u32) -> u32 {
-    if (s.dec != 0xFFFFFFFFu) {
+    if (is_samples(s)) {
+        return dec_sample(s, x, y, k);
+    }
+    // (DEC_ONLY: every textured set-up of the batch has a decoded copy, so the read in place below folds away)
+    if (DEC_ONLY || s.dec != 0xFFFFFFFFu) {
         // plan_decodes (gpu.cpp) gives a decoded texture only to a setup whose clamp or repeat region lies inside it, so x and y stay inside the
         // texture; the bound keeps the index inside the buffer in any case (in place of wgpu's run-time check, PS2_GPU_TRUSTED)
         let hd_shift = (s.dec >> 28u) & 7u;
@@ -1035,13 +1158,15 @@ fn sample_decoded(s: Setup, uin: f32, vin: f32) -> u32 {
 }
 
 fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
-    if (DEC_ONLY) {
+    // DEC_SAMPLES: a copy with every sample is read below as the texels in place would be (fetch_at reads the copy); the HD override's
+    // branch and the 32-bit read in place are never taken there (no override, every texture decoded) and are left out
+    if (DEC_ONLY && !is_samples(s)) {
         return sample_decoded(s, uin, vin);
     }
     if (rt_copy) {
         return sample_scaled(s, uin, vin);
     }
-    if (s.dec != 0xFFFFFFFFu) {
+    if (!DEC_ONLY && s.dec != 0xFFFFFFFFu) {
         let hd_shift = (s.dec >> 28u) & 7u;
         if (hd_shift > 0u) {
             let scale_f = f32(1u << hd_shift);
@@ -1081,7 +1206,7 @@ fn sample(s: Setup, uin: f32, vin: f32, k: u32) -> u32 {
     let xb = texel_x(s, x0 + 1);
     let ya = texel_y(s, y0);
     let yb = texel_y(s, y0 + 1);
-    if (s.dec == 0xFFFFFFFFu && s.tpsm <= 1u) {
+    if (!DEC_ONLY && s.dec == 0xFFFFFFFFu && s.tpsm <= 1u) {
         // 32-bit colour: the page position and the position inside the page are separate sums of the x and the y part
         let pxa = (xa >> 6u) * 8192u + s.tf.base;
         let pxb = (xb >> 6u) * 8192u + s.tf.base;
@@ -1765,7 +1890,7 @@ fn shade_at(p: u32, s: Setup, x: i32, y: i32, k: u32, px: f32, py: f32) {
             let near_x = abs(abs(du) - abs(dx)) <= abs(dx) * 0.05;
             let near_y = abs(abs(dv) - abs(dy)) <= abs(dy) * 0.05;
             let exact = abs(du) >= abs(dx) * 0.999 && abs(dv) >= abs(dy) * 0.999;
-            rt_copy = SCALE > 1u && has(s, F_TME) && direct && s.dec == 0xFFFFFFFFu && near_x && near_y && !exact;
+            rt_copy = SCALE > 1u && has(s, F_TME) && direct && (s.dec == 0xFFFFFFFFu || is_samples(s)) && near_x && near_y && !exact;
             if (point && abs(du) >= abs(dx) * 0.999) {
                 ux = f32(x);
             }
@@ -1868,6 +1993,21 @@ fn decode(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let s = load_setup(prm(0u));
+    if (prm(3u) != 0u) {
+        // every sample of every texel, in rows of samples (dec_sample): a picture the GS drew at SCALE > 1. One thread a texel (prm 2 counts
+        // texels here), so its place in memory is found once for its SCALE x SCALE samples, which lie side by side there.
+        let x = i & ((1u << s.tw) - 1u);
+        let y = i >> s.tw;
+        let l = addr(s.tf, x, y);
+        let row = (1u << s.tw) * SCALE;
+        let at = prm(1u) + y * SCALE * row + x * SCALE;
+        for (var ky = 0u; ky < SCALE; ky = ky + 1u) {
+            for (var kx = 0u; kx < SCALE; kx = kx + 1u) {
+                decoded[at + ky * row + kx] = convert(s, load_at(l, ky * SCALE + kx));
+            }
+        }
+        return;
+    }
     let x = i & ((1u << s.tw) - 1u);
     let y = i >> s.tw;
     decoded[prm(1u) + i] = convert(s, load_at(addr(s.tf, x, y), 0u));
