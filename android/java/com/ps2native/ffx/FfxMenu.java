@@ -59,11 +59,12 @@ final class FfxMenu extends FrameLayout {
     static final int HP = 0x14, MP = 0x18, HP_MAX = 0x1C, MP_MAX = 0x20, JOINED = 0x24, STATS = 0x27, OD = 0x31, OD_MAX = 0x32, SLV = 0x33;
     static final String[] NAMES = {"Tidus", "Yuna", "Auron", "Kimahri", "Wakka", "Lulu", "Rikku"};
     static final String[] STAT_NAMES = {"Strength", "Defense", "Magic", "Magic Def", "Agility", "Luck", "Evasion", "Accuracy"};
-    static final String[] COMMANDS = {"Sphere Grid", "Item", "Ability", "Overdrive", "Equip", "Status", "Aeons", "Formation", "Config", "Help"};
+    static final String[] COMMANDS = {"Sphere Grid", "Item", "Ability", "Overdrive", "Equip", "Status", "Aeons", "Formation", "Config", "Help", "Map"};
     static final int CMD_ABILITY = 2, CMD_EQUIP = 4;
     static final int CMD_ITEM = 1, CMD_STATUS = 5;  // the commands this menu shows itself; the rest open the game's menu
     static final int CMD_SPHERE = 0, PAGE_SPHERE = 101;  // the Sphere Grid: a live map (page 0 is home, so it has its own page number)
     static final int CMD_OVERDRIVE = 3, CMD_AEONS = 6, CMD_FORMATION = 7, CMD_CONFIG = 8;
+    static final int CMD_MAP = 10;  // the field map (FieldMapView): not in the game's menu, so after its commands
     // Overdrive modes (found by setting Tidus's mode in the game's Overdrive screen): +0x30 of a character block is the mode in use
     // (0 Warrior ... 16 Loner, the order of the game's mode text), +0x80 a u32 of the modes learned, a bit each, and +0x58 a u16 per
     // mode that counts its uses down: at the end of a battle the game learns every mode whose count is 0 (0x1E1360). The game's Set
@@ -274,6 +275,10 @@ final class FfxMenu extends FrameLayout {
     // the blitzball page: shown while a match is on (Blitz.java)
     static final int PAGE_BLITZ = 103;
     private final LinearLayout blitzPage;
+    private final LinearLayout mapPage;
+    private final FieldMapView fieldMap;
+    private final TextView mapPlace, mapFollow;
+    private boolean mapBeforeBattle;  // the map was up when a battle began: it comes back after
     private final BlitzPool blitzPool;
     private final TextView blitzScore, blitzTime, blitzWho, blitzWhat, blitzHp, blitzStats, blitzShot, blitzNearTitle;
     private final TextView[] blitzNear = new TextView[4];
@@ -761,6 +766,31 @@ final class FfxMenu extends FrameLayout {
         blitzBody.addView(blitzSide, bslp);
         blitzPage.addView(blitzBody, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         body.addView(blitzPage);
+
+        // the field map: the floor from above with the party leader and the save spheres; Follow keeps the leader in the middle
+        mapPage = page("Map");
+        LinearLayout mapBar = (LinearLayout) mapPage.getChildAt(0);
+        mapPlace = text("", 17, DIM, true);
+        mapPlace.setPadding(24, 0, 12, 0);
+        mapPlace.setSingleLine(true);
+        mapPlace.setEllipsize(TextUtils.TruncateAt.END);
+        mapBar.addView(mapPlace, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        mapFollow = text("Follow", 17, TEXT, true);
+        TextView mapWhole = text("Whole area", 17, TEXT, true);
+        for (TextView b : new TextView[]{mapFollow, mapWhole}) {
+            b.setGravity(Gravity.CENTER);
+            b.setPadding(28, 0, 28, 0);
+            b.setBackground(panel(CMD_TOP, CMD_BOTTOM, RIM, 12));
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 64);
+            blp.setMargins(10, 0, 0, 0);
+            mapBar.addView(b, blp);
+        }
+        fieldMap = new FieldMapView(context);
+        fieldMap.setListener(on -> mapFollow.setBackground(panel(CMD_TOP, CMD_BOTTOM, on ? GOLD : RIM, 12)));
+        mapFollow.setOnClickListener(tick(v -> fieldMap.setFollow(!fieldMap.following())));
+        mapWhole.setOnClickListener(tick(v -> fieldMap.showWhole()));
+        mapPage.addView(fieldMap, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        body.addView(mapPage);
 
         // the footer: play time and gil
         LinearLayout footer = new LinearLayout(context);
@@ -2831,6 +2861,8 @@ final class FfxMenu extends FrameLayout {
         if (which == PAGE_AIRSHIP) airshipDepth = -1;  // the help line and list again
         blitzPage.setVisibility(which == PAGE_BLITZ ? View.VISIBLE : View.GONE);
         if (which == PAGE_BLITZ) blitzPick = -1;
+        mapPage.setVisibility(which == CMD_MAP ? View.VISIBLE : View.GONE);
+        if (which == CMD_MAP) mapPlace.setText(place.getText());
         if (which != PAGE_BATTLE) setBattleView(VIEW_COMMANDS);
         battleKey = "";
         lastEquip = lastAbility = lastOverdrive = lastAeon = lastFormation = lastConfig = "";
@@ -2841,6 +2873,7 @@ final class FfxMenu extends FrameLayout {
         help.setText(which == CMD_ITEM ? "Tap an item, then who to use it on." : which == CMD_STATUS || which == CMD_EQUIP || which == CMD_ABILITY ? "Tap a name to see that character."
                 : which == PAGE_BATTLE ? "Tap a command. The pad moves through lists and targets on the main screen."
                 : which == PAGE_SPHERE ? "Drag to move, pinch or double tap to zoom, tap a node to see it."
+                : which == CMD_MAP ? "Drag to move, pinch or double tap to zoom."
                 : which == PAGE_BLITZ ? "Tap a player to see their numbers; tap them again to follow the ball."
                 : which == CMD_OVERDRIVE ? "Tap a learned mode to use it."
                 : which == CMD_AEONS ? "Tap an aeon to see it, or an ability to read about it."
@@ -2916,7 +2949,7 @@ final class FfxMenu extends FrameLayout {
 
     private static boolean isLive(int cmd) {
         return cmd == CMD_ITEM || cmd == CMD_STATUS || cmd == CMD_EQUIP || cmd == CMD_ABILITY || cmd == CMD_SPHERE || cmd == CMD_OVERDRIVE
-                || cmd == CMD_AEONS || cmd == CMD_FORMATION || cmd == CMD_CONFIG;
+                || cmd == CMD_AEONS || cmd == CMD_FORMATION || cmd == CMD_CONFIG || cmd == CMD_MAP;
     }
 
     private void rebuildTabs(final LinearLayout tabs) {
@@ -3306,7 +3339,8 @@ final class FfxMenu extends FrameLayout {
         if (!battle) lastPromptTick = -1;
         if (battle != inBattle) {
             inBattle = battle;
-            show(battle ? PAGE_BATTLE : 0);
+            if (battle) mapBeforeBattle = page == CMD_MAP;
+            show(battle ? PAGE_BATTLE : mapBeforeBattle ? CMD_MAP : 0);
         }
         if (battle) refreshBattle(listAt);
         // the airship's destination menu: its page comes up as the menu opens (and goes as it closes)
@@ -3373,6 +3407,10 @@ final class FfxMenu extends FrameLayout {
         if (page == CMD_AEONS && ticks % 5 == 0) refreshAeons();
         if (page == CMD_FORMATION && ticks % 5 == 0) refreshFormation(chars);
         if (page == CMD_CONFIG && ticks % 5 == 0) refreshConfig();
+        if (page == CMD_MAP) {
+            fieldMap.refresh();
+            if (ticks % 10 == 1) mapPlace.setText(place.getText());
+        }
         if (page == PAGE_SPHERE && ticks % 5 == 0) {
             loadNodeNames();
             sphereGrid.refreshLive();
