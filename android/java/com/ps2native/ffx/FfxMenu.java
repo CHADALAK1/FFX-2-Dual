@@ -295,6 +295,12 @@ final class FfxMenu extends FrameLayout {
     private TextView sphereActivate, sphereMove, sphereOther, sphereCopy;
     private LinearLayout sphereBar, sphereChoices;  // the buttons under the map, and the special spheres that fit (Other spheres)
     private HorizontalScrollView sphereChoiceScroll;
+    // right of the Sphere Grid title: the chosen character's S.LV, then the spheres held (STRIP_SPHERES; the last cell only for a
+    // tapped node that takes another sphere, a Fortune or Key Sphere)
+    private static final int[] STRIP_SPHERES = {SphereActions.POWER, SphereActions.MANA, SphereActions.SPEED, SphereActions.ABILITY};
+    private LinearLayout sphereStats;
+    private final LinearLayout[] statCells = new LinearLayout[STRIP_SPHERES.length + 2];
+    private final TextView[] statLabels = new TextView[statCells.length], statNumbers = new TextView[statCells.length];
     private int itemModeFor = -1;          // the item whose mode the game was asked for (selectItem)
     private boolean itemForParty;          // and whether it goes to the whole party (the game's mode 0)
     private int activateSphere;  // the sphere the Activate button uses
@@ -499,6 +505,36 @@ final class FfxMenu extends FrameLayout {
 
         // the Sphere Grid: a tab per party member (whose activations are lit), the map, and the game's own grid for using spheres
         spherePage = page("Sphere Grid");
+        // in the title's row: a cell each for S.LV and the spheres, a small name over the number (refreshSphereStats fills them)
+        sphereStats = new LinearLayout(context);
+        sphereStats.setOrientation(LinearLayout.HORIZONTAL);
+        for (int k = 0; k < statCells.length; ++k) {
+            LinearLayout cell = new LinearLayout(context);
+            cell.setOrientation(LinearLayout.VERTICAL);
+            cell.setGravity(Gravity.CENTER);
+            TextView label = text(k == 0 ? "S.LV" : "", 10, k == 0 ? GOLD : DIM, true), number = text("", 15, TEXT, true);
+            for (TextView tv : new TextView[]{label, number}) {
+                tv.setGravity(Gravity.CENTER);
+                tv.setIncludeFontPadding(false);
+                tv.setMaxLines(1);
+            }
+            // smaller until it fits (a Key Sphere's name in a sixth cell); fixed heights, as sizing to fit needs
+            label.setAutoSizeTextTypeUniformWithConfiguration(7, 10, 1, TypedValue.COMPLEX_UNIT_SP);
+            number.setAutoSizeTextTypeUniformWithConfiguration(10, 15, 1, TypedValue.COMPLEX_UNIT_SP);
+            cell.addView(label, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 28));
+            cell.addView(number, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 42));
+            cell.setPadding(4, 0, 4, 0);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, 74, 1f);
+            clp.setMargins(3, 0, 3, 0);
+            sphereStats.addView(cell, clp);
+            statCells[k] = cell;
+            statLabels[k] = label;
+            statNumbers[k] = number;
+        }
+        statCells[statCells.length - 1].setVisibility(View.GONE);
+        LinearLayout.LayoutParams stp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        stp.setMargins(16, 0, 0, 0);
+        ((LinearLayout) spherePage.getChildAt(0)).addView(sphereStats, stp);
         sphereTabs = new LinearLayout(context);
         sphereTabs.setOrientation(LinearLayout.HORIZONTAL);
         spherePage.addView(sphereTabs, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 76));
@@ -1346,10 +1382,64 @@ final class FfxMenu extends FrameLayout {
 
     /** How many of an item are held (0 when none). */
     private int itemCount(int id) {
+        return itemCounts(new int[]{id})[0];
+    }
+
+    /** How many of each item are held, from one read of the inventory (0 for one not held, and for an id of 0). */
+    private int[] itemCounts(int[] want) {
         byte[] ids = read(INV_IDS, INV_SLOTS * 2), counts = read(INV_COUNTS, INV_SLOTS);
-        for (int i = 0; i < INV_SLOTS && 2 * i + 1 < ids.length && i < counts.length; ++i)
-            if (u16(ids, 2 * i) == id) return counts[i] & 0xFF;
-        return 0;
+        int[] out = new int[want.length];
+        for (int i = 0; i < INV_SLOTS && 2 * i + 1 < ids.length && i < counts.length; ++i) {
+            final int id = u16(ids, 2 * i);
+            for (int k = 0; k < want.length; ++k)
+                if (want[k] != 0 && want[k] == id) out[k] = counts[i] & 0xFF;
+        }
+        return out;
+    }
+
+    private static final String[] STRIP_NAMES = {"Power", "Mana", "Speed", "Ability"};  // until the game's item names are found
+
+    /** A sphere's name without " Sphere" ("Power", "Lv. 3 Key"); "" until the game's item names are found. */
+    private String sphereShort(int id) {
+        final String name = itemName(id);
+        return name.endsWith(" Sphere") ? name.substring(0, name.length() - 7) : name;
+    }
+    private final boolean[] statLit = new boolean[statCells.length];
+
+    /**
+     * The strip in the Sphere Grid's title row: the chosen character's S.LV, and the Power, Mana, Speed and Ability Spheres held. A
+     * tapped node they have not activated lights the sphere it takes (in a sixth cell when it is a Fortune or Key Sphere); 0 is dimmed.
+     */
+    private void refreshSphereStats() {
+        final int who = statusChar;
+        sphereStats.setVisibility(joined(who) ? View.VISIBLE : View.INVISIBLE);
+        if (!joined(who)) return;
+        loadItemTable();
+        statNumbers[0].setText(String.valueOf(read(CHAR_BASE + who * CHAR_SIZE + SLV, 1)[0] & 0xFF));
+        final int node = sphereGrid.picked();
+        final int takes = node < 0 || !sphereGrid.hasLayout() || (sphereGrid.activatedBits(node) & (1 << who)) != 0 ? 0
+                : SphereActions.sphereFor(sphereGrid.type(node));
+        final int last = statCells.length - 1;
+        int[] ids = new int[last];  // the spheres of cells 1 to last
+        System.arraycopy(STRIP_SPHERES, 0, ids, 0, STRIP_SPHERES.length);
+        ids[last - 1] = takes;
+        for (int s : STRIP_SPHERES) if (s == takes) ids[last - 1] = 0;
+        final int[] have = itemCounts(ids);
+        statCells[last].setVisibility(ids[last - 1] != 0 ? View.VISIBLE : View.GONE);
+        for (int k = 1; k <= last; ++k) {
+            final int id = ids[k - 1];
+            if (id == 0) continue;
+            final String name = sphereShort(id);
+            statLabels[k].setText(name.isEmpty() ? (k - 1 < STRIP_NAMES.length ? STRIP_NAMES[k - 1] : "Sphere") : name);
+            statNumbers[k].setText(String.valueOf(have[k - 1]));
+            final boolean lit = id == takes;
+            if (lit != statLit[k]) {
+                statLit[k] = lit;
+                statCells[k].setBackground(lit ? panel(INK, INK, GOLD, 10) : null);
+                statLabels[k].setTextColor(lit ? GOLD : DIM);
+            }
+            statNumbers[k].setTextColor(have[k - 1] == 0 ? DIM : lit ? GOLD : TEXT);
+        }
     }
 
     /**
@@ -1357,6 +1447,7 @@ final class FfxMenu extends FrameLayout {
      * a way to it (not through locks); the S.LV shown counts the nodes on the way they have not activated (the game decides in the end).
      */
     private void updateSphereButtons(int node) {
+        refreshSphereStats();  // the sphere the node takes, lit
         sphereActivate.setVisibility(View.GONE);
         sphereMove.setVisibility(View.GONE);
         sphereOther.setVisibility(View.GONE);
@@ -1375,7 +1466,8 @@ final class FfxMenu extends FrameLayout {
             int sphere = SphereActions.sphereFor(t), have = sphere == 0 ? 0 : itemCount(sphere);
             if (have > 0) {
                 activateSphere = sphere;
-                sphereActivate.setText("Activate (" + itemName(sphere) + " " + have + ")");
+                // the count is in the strip above the map (the whole name and count were cut off in the button)
+                sphereActivate.setText("Activate (" + sphereShort(sphere) + ")");
                 sphereActivate.setVisibility(View.VISIBLE);
             }
         }
@@ -3285,6 +3377,7 @@ final class FfxMenu extends FrameLayout {
             loadNodeNames();
             sphereGrid.refreshLive();
             sphereNote.setVisibility(sphereGrid.hasLayout() ? View.GONE : View.VISIBLE);
+            refreshSphereStats();
         }
     }
 
