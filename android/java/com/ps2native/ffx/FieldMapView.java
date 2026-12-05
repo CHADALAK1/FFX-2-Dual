@@ -15,7 +15,7 @@ import android.view.View;
 
 /**
  * The field from above, drawn live on the lower screen: the floor the game lets the party walk on (the walkmesh its corner minimap
- * draws), its edges, the save spheres, and the party leader with the way they face. North is up, as on the minimap. A new area
+ * draws), its edges, the save spheres, where to go next, and the party leader with the way they face. North is up, as on the minimap. A new area
  * shows whole; drag to move, pinch or double tap to zoom. With follow on, the map keeps the leader in the middle.
  *
  * The game's memory (found 2026-12-05 from RAM dumps in the Tower of the Dead and Kilika Woods, and the code that sets the walkmesh
@@ -32,6 +32,15 @@ import android.view.View;
  *  - the field's actors: ACTORS holds the table's address and the number of entries, ACTOR_SIZE bytes each: +0 u16 the model
  *    (SAVE_SPHERE for a save sphere), +2 in use, +0x10 the position, +0x164 the facing in radians (the direction is cos, sin along
  *    x, z), +0x82E the triangle stood on (-1: off the floor, as hidden party members are). The leader is the actor at LEADER_POS.
+ *  - where to go next, the orange marker of the game's minimap (found from its draw code, 0x195ED0, which puts the marker on with
+ *    0x195A88 for each entry 0x149650 reads with DESTINATION set): EVENT points to the running event, the area's script. Its +0 bit
+ *    0 says it is up, +0x48 points to the event's file. That file at +44 holds the offset of a header whose +24 is the offset (from
+ *    the file) of the marker list: a count, then 8 bytes an entry, u32 flags and u16 the number of a worker (a script object). The
+ *    event's workers are at +0x1C, in groups of sizes 2904, 1368, 1464, 744 and 48 bytes (counts: +0xC all of them less the
+ *    next three, +0x16, +0x14, +0x18, the rest; +0x10 the total), as 0x13AAC8 finds them. A worker: +0 points to its type byte,
+ *    +0x2E the worker whose place it shows, +0x34 bit 27 shown on the map, +0xBC flags that stand in for the list's when negative.
+ *    The place, 0x1493F8: at +644 for types 5 and 6, else +1368 (none for type 4): a point (x, y, z), or for types 2 and 5 a
+ *    zone whose middle is half way between it and the corner 48 bytes on.
  */
 final class FieldMapView extends View {
     interface Listener {
@@ -41,7 +50,10 @@ final class FieldMapView extends View {
     static final int MESH = 0x564934, LEADER_POS = 0x571460, ACTORS = 0x2FD6E4, ACTOR_SIZE = 0x840;
     static final int A_MODEL = 0x0, A_USED = 0x2, A_POS = 0x10, A_FACING = 0x164, A_TRI = 0x82E;
     static final int MESH_MARK = 0x1203, BLOCKED = 0x8000, SAVE_SPHERE = 0x5001;
-    private static final int RAM = 0x2000000, MAX_VERTS = 20000, MAX_TRIS = 30000, MAX_ACTORS = 96;
+    static final int EVENT = 0x5721D0, DESTINATION = 0x2000;
+    private static final int RAM = 0x2000000, MAX_VERTS = 20000, MAX_TRIS = 30000, MAX_ACTORS = 96, MAX_MARKS = 64;
+    private static final int[] WORKER_SIZES = {2904, 1368, 1464, 744, 48};
+    private static final int ORANGE = Color.rgb(255, 146, 48);
 
     // the area drawn: its header (address and first 16 bytes, to see it change) and its floor in world units
     private int header;
@@ -57,6 +69,8 @@ final class FieldMapView extends View {
     private float leaderX, leaderZ, facing;
     private int leaderActor = -1, ticks;
     private float[] saves = new float[0];  // x, z pairs
+    private float[] dests = new float[0];  // where to go next, x, z pairs
+    private boolean marksPending = true;
 
     // the view: world to pixels is (x * scale + offX, -z * scale + offY)
     private float scale = 1f, offX, offY, fitScale = 1f;
@@ -164,6 +178,7 @@ final class FieldMapView extends View {
                 return;
             }
             leaderActor = -1;
+            marksPending = true;
             fitPending = true;
             setFollow(false);
         }
@@ -180,6 +195,10 @@ final class FieldMapView extends View {
         }
         // the actors: all of them each second (the save spheres, and which one is the leader), the leader's facing every time
         if (leaderActor < 0 || ticks % 10 == 0) readActors();
+        if (marksPending || ticks % 10 == 5) {
+            marksPending = false;
+            readMarkers();
+        }
         if (leaderActor >= 0) {
             final int base = peek1(ACTORS, 4) & 0x1FFFFFFF;
             final int e = base + leaderActor * ACTOR_SIZE;
@@ -203,6 +222,7 @@ final class FieldMapView extends View {
         leaderActor = -1;
         leaderSeen = facingSeen = false;
         saves = new float[0];
+        dests = new float[0];
         invalidate();
     }
 
@@ -311,6 +331,72 @@ final class FieldMapView extends View {
         leaderActor = best;
     }
 
+    /** Where the game's minimap points next: the shown entries of the event's marker list with DESTINATION (see the class comment). */
+    private void readMarkers() {
+        dests = new float[0];
+        final int g = peek1(EVENT, 4) & 0x1FFFFFFF;
+        if (!inRam(g, 0x50)) return;
+        final byte[] gb = peek(g, 0x50);
+        if (gb.length < 0x50 || (u32(gb, 0) & 1) == 0) return;
+        final int file = u32(gb, 0x48) & 0x1FFFFFFF;
+        if (!inRam(file, 48)) return;
+        final int head = peek1(file + 44, 4);
+        if (head == 0 || !inRam(file + head, 28)) return;
+        final int at = peek1(file + head + 24, 4);
+        if (at == 0 || !inRam(file + at, 4)) return;
+        final int list = file + at, n = peek1(list, 4);
+        if (n <= 0 || n > MAX_MARKS || !inRam(list, 4 + n * 8)) return;
+        final byte[] lb = peek(list + 4, n * 8);
+        if (lb.length < n * 8) return;
+        final float[] found = new float[n * 2];
+        int k = 0;
+        for (int i = 0; i < n; ++i) {
+            final int w = worker(gb, u16(lb, i * 8 + 4));
+            if (w == 0) continue;
+            final byte[] wb = peek(w, 0xC0);
+            if (wb.length < 0xC0 || (u32(wb, 0x34) >>> 27 & 1) == 0) continue;
+            final int over = u32(wb, 0xBC), flags = over < 0 ? over & 0x7FFFFFFF : u32(lb, i * 8);
+            if ((flags & DESTINATION) == 0) continue;
+            final int place = worker(gb, u16(wb, 0x2E));
+            if (place == 0) continue;
+            final int typeAt = peek1(place, 4) & 0x1FFFFFFF;
+            if (!inRam(typeAt, 1)) continue;
+            final int type = peek1(typeAt, 1) & 0xFF;
+            if (type == 4) continue;
+            final int pa = place + (type == 5 || type == 6 ? 644 : 1368);
+            if (!inRam(pa, 60)) continue;
+            final byte[] p = peek(pa, 60);
+            if (p.length < 60) continue;
+            float x = f32(p, 0), z = f32(p, 8);
+            if (type == 2 || type == 5) {
+                x = (x + f32(p, 48)) * 0.5f;
+                z = (z + f32(p, 56)) * 0.5f;
+            }
+            if (!Float.isFinite(x) || !Float.isFinite(z) || Math.abs(x) > 1e5f || Math.abs(z) > 1e5f) continue;
+            found[k * 2] = x;
+            found[k * 2 + 1] = z;
+            ++k;
+        }
+        dests = java.util.Arrays.copyOf(found, k * 2);
+    }
+
+    /** The address of the event's worker id (g: the event's first 0x50 bytes), 0 when there's none. */
+    private static int worker(byte[] g, int id) {
+        final int n2 = u16(g, 0x16), n3 = u16(g, 0x14), n4 = u16(g, 0x18), first = u16(g, 0xC) - n2 - n3 - n4;
+        if (first < 0 || id >= u16(g, 0x10)) return 0;
+        final int[] counts = {first, n2, n3, n4, Integer.MAX_VALUE};
+        long base = u32(g, 0x1C) & 0x1FFFFFFF;
+        for (int k = 0; k < counts.length; ++k) {
+            if (id < counts[k]) {
+                final long a = base + (long) id * WORKER_SIZES[k];
+                return a < RAM && inRam((int) a, 0xC0) ? (int) a : 0;
+            }
+            id -= counts[k];
+            base += (long) counts[k] * WORKER_SIZES[k];
+        }
+        return 0;
+    }
+
     // ------------------------------------------------------------------------------------------------ drawing
 
     private float sx(float x) {
@@ -412,6 +498,8 @@ final class FieldMapView extends View {
             c.drawPath(path, fill);
         }
 
+        drawDestinations(c, w, h);
+
         // the leader: a gold arrow the way they face (a gold dot when the facing isn't known), with a ring round it
         if (leaderSeen) {
             final float x = sx(leaderX), y = sy(leaderZ), a = 8f * dp;
@@ -438,6 +526,62 @@ final class FieldMapView extends View {
         }
         c.restore();
         drawNorth(c, w - 26 * dp, 30 * dp);
+        if (dests.length > 0) {
+            // what the orange marker is
+            final float x = 18 * dp, y = h - 16 * dp;
+            fill.setColor(ORANGE);
+            c.drawCircle(x, y - 4 * dp, 5 * dp, fill);
+            label.setColor(FfxMenu.DIM);
+            label.setTextSize(12 * dp);
+            label.setTextAlign(Paint.Align.LEFT);
+            c.drawText("Where to go next", x + 10 * dp, y, label);
+            label.setTextAlign(Paint.Align.CENTER);
+        }
+    }
+
+    /**
+     * Where to go next, as the game's minimap marks it: an orange dot in a ring that swells and fades. Out of view, an orange arrow at
+     * the edge points the way.
+     */
+    private void drawDestinations(Canvas c, int w, int h) {
+        final float r = 6.5f * dp, m = 20 * dp, pulse = (android.os.SystemClock.uptimeMillis() % 1400) / 1400f;
+        for (int i = 0; i + 1 < dests.length; i += 2) {
+            final float x = sx(dests[i]), y = sy(dests[i + 1]);
+            line.setStyle(Paint.Style.STROKE);
+            if (x >= m && x <= w - m && y >= m && y <= h - m) {
+                line.setStrokeWidth(2f * dp);
+                line.setColor(Color.argb((int) (220 * (1f - pulse)), 255, 160, 70));
+                c.drawCircle(x, y, r * (1.3f + 1.5f * pulse), line);
+                fill.setColor(ORANGE);
+                c.drawCircle(x, y, r, fill);
+                line.setStrokeWidth(1.2f * dp);
+                line.setColor(Color.rgb(80, 34, 0));
+                c.drawCircle(x, y, r, line);
+                fill.setColor(Color.WHITE);
+                c.drawCircle(x, y, r * 0.34f, fill);
+                continue;
+            }
+            // the line from the middle of the view to it, cut at the edge (less a margin): the arrow's tip
+            final float cx = w / 2f, cy = h / 2f, dx = x - cx, dy = y - cy, len = (float) Math.hypot(dx, dy);
+            if (len < 1f) continue;
+            float t = 1f;
+            if (dx > 0) t = Math.min(t, (w - m - cx) / dx);
+            else if (dx < 0) t = Math.min(t, (m - cx) / dx);
+            if (dy > 0) t = Math.min(t, (h - m - cy) / dy);
+            else if (dy < 0) t = Math.min(t, (m - cy) / dy);
+            final float tx = cx + dx * t, ty = cy + dy * t, ux = dx / len, uy = dy / len, nx = -uy, ny = ux, a = 13 * dp;
+            path.rewind();
+            path.moveTo(tx, ty);
+            path.lineTo(tx - ux * a + nx * a * 0.62f, ty - uy * a + ny * a * 0.62f);
+            path.lineTo(tx - ux * a * 0.72f, ty - uy * a * 0.72f);
+            path.lineTo(tx - ux * a - nx * a * 0.62f, ty - uy * a - ny * a * 0.62f);
+            path.close();
+            fill.setColor(Color.argb((int) (255 - 90 * pulse), 255, 146, 48));
+            c.drawPath(path, fill);
+            line.setStrokeWidth(1.2f * dp);
+            line.setColor(Color.rgb(80, 34, 0));
+            c.drawPath(path, line);
+        }
     }
 
     private Path triangles(int[] t) {
