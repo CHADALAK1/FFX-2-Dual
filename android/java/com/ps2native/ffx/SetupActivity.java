@@ -1,7 +1,10 @@
 package com.ps2native.ffx;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.UriPermission;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -9,21 +12,16 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
-import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.View;
-import android.view.WindowManager;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -33,29 +31,42 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * The app's launcher entry. When the disc image is in place (disc.iso in the app's files folder, where host/android_main.cpp
- * looks for it) it starts the game at once; otherwise it asks for the image: "Choose your disc image" opens Android's file
- * picker, the file is checked (an ISO 9660 image whose SYSTEM.CNF boots SLUS_203.12, the US version, and not cut short) and
- * copied into place, then the game starts. A PC with adb works too (the screen shows the command). The image is the player's
- * own; nothing of the game is in the app.
+ * The app's launcher entry: it finds the disc image and starts the game (DualActivity), or asks for the image.
+ *
+ *  - disc.iso in the app's files folder (copied there with adb) is used first, as host/android_main.cpp looks there.
+ *  - Otherwise the image the player chose before: "Choose your disc image" opens Android's file picker, the file is checked (an
+ *    ISO 9660 image whose SYSTEM.CNF boots SLUS_203.12, the US version, and not cut short) and used where it is, not copied.
+ *    The app keeps Android's read permission for it (takePersistableUriPermission) and its address in its own settings
+ *    (SharedPreferences "setup", private to the app; uninstalling or Clear storage removes both), so later starts go straight
+ *    to the game. DualActivity opens it and hands the game the open file (chosenDisc, PS2_DISC=fd:n).
+ *  - If that file was moved, renamed or deleted, the screen says so and asks for it again.
+ * The image is the player's own; nothing of the game is in the app.
  */
 public class SetupActivity extends Activity {
     private static final String TAG = "ps2setup";
     private static final int PICK = 1;
     static final String SERIAL = "SLUS_203.12";  // the US version: the only one the build's code is of
     private static final int SECTOR = 2048;
-    private static final long MARGIN = 64L << 20;  // room to leave free beyond the image
+    private static final String PREFS = "setup", KEY_URI = "disc", KEY_NAME = "disc_name";
 
     private static final int BG = Color.rgb(14, 14, 26), TEXT = Color.rgb(226, 226, 236), DIM = Color.rgb(150, 150, 172),
             BAD = Color.rgb(255, 128, 112), BTN_TOP = Color.rgb(96, 74, 178), BTN_BOTTOM = Color.rgb(58, 42, 120),
             RIM = Color.rgb(150, 132, 220);
 
-    private TextView status, choose, start;
-    private ProgressBar bar;
-    private volatile boolean cancel;
+    private TextView status, choose;
 
-    static File discFile(Activity a) {
-        return new File(a.getExternalFilesDir(null), "disc.iso");
+    static File discFile(Context c) {
+        return new File(c.getExternalFilesDir(null), "disc.iso");
+    }
+
+    /** The image chosen in this screen before, or null. */
+    static Uri chosenDisc(Context c) {
+        final String s = c.getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_URI, null);
+        return s == null ? null : Uri.parse(s);
+    }
+
+    private static String chosenName(Context c) {
+        return c.getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_NAME, "the disc image");
     }
 
     @Override
@@ -65,7 +76,17 @@ public class SetupActivity extends Activity {
             startGame();
             return;
         }
+        final Uri uri = chosenDisc(this);
+        String why = null;
+        if (uri != null) {
+            why = checkUri(uri);
+            if (why == null) {
+                startGame();
+                return;
+            }
+        }
         buildScreen();
+        if (why != null) say(why, true);
     }
 
     private void startGame() {
@@ -113,34 +134,21 @@ public class SetupActivity extends Activity {
         title.setTypeface(Typeface.DEFAULT_BOLD);
         col.addView(title);
         TextView body = text("This app plays your own copy of Final Fantasy X, the US version (SLUS-20312), from a disc image (.iso) "
-                + "made from your disc. Choose the image and it is copied into the app's folder (it can take a few minutes, and "
-                + "needs about 4.6 GB free).", 16, TEXT);
+                + "made from your disc. Copy the image to this device (for example into Download), then choose it here. The app "
+                + "plays it from where it is and remembers it, so leave it there: if it is moved or deleted, the app asks for it "
+                + "again.", 16, TEXT);
         body.setPadding(0, dp(12), 0, dp(20));
         col.addView(body);
 
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
         choose = button("Choose your disc image");
         choose.setOnClickListener(v -> pick());
-        buttons.addView(choose);
-        start = button("Start the game");
-        start.setVisibility(View.GONE);
-        start.setOnClickListener(v -> startGame());
-        buttons.addView(start);
-        col.addView(buttons, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        col.addView(choose, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        bar.setMax(1000);
-        bar.setProgressTintList(android.content.res.ColorStateList.valueOf(RIM));
-        bar.setVisibility(View.GONE);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(16));
-        lp.topMargin = dp(20);
-        col.addView(bar, lp);
         status = text("", 16, TEXT);
-        status.setPadding(0, dp(12), 0, 0);
+        status.setPadding(0, dp(16), 0, 0);
         col.addView(status);
 
-        TextView pc = text("Or copy it there from a PC with adb:\nadb push disc.iso " + folder + "/disc.iso", 14, DIM);
+        TextView pc = text("Or put it in the app's own folder from a PC with adb:\nadb push disc.iso " + folder + "/disc.iso", 14, DIM);
         pc.setTypeface(Typeface.MONOSPACE);
         pc.setTextIsSelectable(true);
         pc.setPadding(0, dp(28), 0, 0);
@@ -159,11 +167,13 @@ public class SetupActivity extends Activity {
     }
 
     private void pick() {
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .putExtra(Intent.EXTRA_LOCAL_ONLY, true)  // a cloud file would be downloaded on every read
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         try {
             startActivityForResult(i, PICK);
         } catch (android.content.ActivityNotFoundException e) {
-            say("This device has no file picker; copy the image with adb instead (below).", true);
+            say("This device has no file picker; put the image in the app's folder with adb instead (below).", true);
         }
     }
 
@@ -175,16 +185,69 @@ public class SetupActivity extends Activity {
         choose.setEnabled(false);
         choose.setAlpha(0.5f);
         say("Checking the image...", false);
-        new Thread(() -> copy(uri), "disc copy").start();
+        new Thread(() -> {
+            final String why = checkUri(uri);
+            final String kept = why == null ? keep(uri) : why;
+            runOnUiThread(() -> {
+                if (kept == null) {
+                    startGame();
+                    return;
+                }
+                choose.setEnabled(true);
+                choose.setAlpha(1f);
+                say(kept, true);
+            });
+        }, "disc check").start();
     }
 
-    @Override
-    protected void onDestroy() {
-        cancel = true;  // a copy still going stops and removes its part file
-        super.onDestroy();
+    /** Keeps the read permission and the address of the chosen image (and gives up any older one); why not, or null. */
+    private String keep(Uri uri) {
+        try {
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException e) {
+            Log.w(TAG, "no lasting permission for " + uri, e);
+            return "That file can't be kept for later. Choose it from the device's own storage, for example Download.";
+        }
+        for (UriPermission p : getContentResolver().getPersistedUriPermissions())
+            if (!p.getUri().equals(uri)) getContentResolver().releasePersistableUriPermission(p.getUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_URI, uri.toString()).putString(KEY_NAME, displayName(uri)).apply();
+        Log.i(TAG, "disc image: " + uri);
+        return null;
     }
 
-    // ------------------------------------------------------------------------------------------------ checking and copying
+    private String displayName(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !c.isNull(0)) return c.getString(0);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "no name for " + uri, e);
+        }
+        return "the disc image";
+    }
+
+    // ------------------------------------------------------------------------------------------------ checking
+
+    /** Why the image at uri can't be played, or null. A chosen image that can't be opened any more is forgotten. */
+    private String checkUri(Uri uri) {
+        try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
+             FileInputStream in = new FileInputStream(pfd.getFileDescriptor())) {
+            final FileChannel ch = in.getChannel();
+            return check(ch, pfd.getStatSize() >= 0 ? pfd.getStatSize() : ch.size());
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "can't open " + uri, e);
+            if (uri.equals(chosenDisc(this))) {
+                final String name = chosenName(this);
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().clear().apply();
+                try {
+                    getContentResolver().releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (SecurityException ignored) {
+                    // already gone with the file
+                }
+                return "The disc image you chose before, " + name + ", can't be opened any more: it was moved, renamed or deleted. "
+                        + "Choose it again.";
+            }
+            return "That file can't be read" + (e.getMessage() != null ? " (" + e.getMessage() + ")." : ".");
+        }
+    }
 
     private static int u32(byte[] b, int at) {
         return (b[at] & 0xFF) | (b[at + 1] & 0xFF) << 8 | (b[at + 2] & 0xFF) << 16 | (b[at + 3] & 0xFF) << 24;
@@ -238,90 +301,5 @@ public class SetupActivity extends Activity {
         if (size < discBytes)
             return "That image is cut short: " + gb(size) + " of the disc's " + gb(discBytes) + ". Make the image again.";
         return null;
-    }
-
-    private void copy(Uri uri) {
-        final File disc = discFile(this), part = new File(disc.getPath() + ".part");
-        String name = "the file";
-        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-            if (c != null && c.moveToFirst() && !c.isNull(0)) name = c.getString(0);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "no name for " + uri, e);
-        }
-        final String picked = name;
-        try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
-             FileInputStream in = new FileInputStream(pfd.getFileDescriptor())) {
-            final FileChannel src = in.getChannel();
-            final long size = pfd.getStatSize() >= 0 ? pfd.getStatSize() : src.size();
-            final String why = check(src, size);
-            if (why != null) {
-                fail(why);
-                return;
-            }
-            if (part.exists() && !part.delete()) Log.w(TAG, "can't remove an old " + part);
-            final long free = disc.getParentFile().getUsableSpace();
-            if (free < size + MARGIN) {
-                fail("There isn't room: the copy needs " + gb(size + MARGIN) + " free and there are " + gb(free) + ".");
-                return;
-            }
-            runOnUiThread(() -> {
-                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                bar.setProgress(0);
-                bar.setVisibility(View.VISIBLE);
-            });
-            final long t0 = SystemClock.elapsedRealtime();
-            long done = 0, shown = 0;
-            final ByteBuffer buf = ByteBuffer.allocateDirect(4 << 20);
-            try (FileOutputStream out = new FileOutputStream(part)) {
-                final FileChannel dst = out.getChannel();
-                while (done < size) {
-                    if (cancel) throw new IOException("stopped");
-                    buf.clear();
-                    final int n = src.read(buf, done);
-                    if (n < 0) break;
-                    buf.flip();
-                    while (buf.hasRemaining()) dst.write(buf);
-                    done += n;
-                    final long now = SystemClock.elapsedRealtime();
-                    if (now - shown >= 250 || done >= size) {
-                        shown = now;
-                        final long d = done, secs = (now - t0) / 1000;
-                        final long left = d > 0 && secs > 2 ? (size - d) * secs / d : -1;
-                        runOnUiThread(() -> {
-                            bar.setProgress((int) (d * 1000 / size));
-                            say(String.format(Locale.US, "Copying %s: %.1f of %.1f GB (%d%%)%s", picked, d / 1e9, size / 1e9,
-                                    d * 100 / size, left < 0 ? "" : left >= 90 ? ", about " + (left + 30) / 60 + " min left"
-                                    : ", about " + Math.max(5, left) + " s left"), false);
-                        });
-                    }
-                }
-                out.getFD().sync();
-            }
-            if (done != size || part.length() != size) throw new IOException("only " + gb(part.length()) + " of " + gb(size) + " arrived");
-            if (!part.renameTo(disc)) throw new IOException("can't rename " + part.getName() + " to disc.iso");
-            Log.i(TAG, "copied " + size + " bytes in " + (SystemClock.elapsedRealtime() - t0) + " ms");
-            runOnUiThread(() -> {
-                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                bar.setProgress(1000);
-                choose.setVisibility(View.GONE);
-                start.setVisibility(View.VISIBLE);
-                say("The disc image is in place. " + picked + " is still where you picked it from: delete it in the Files app "
-                        + "to get " + gb(size) + " back.", false);
-            });
-        } catch (IOException | RuntimeException e) {
-            Log.w(TAG, "copy failed", e);
-            if (part.exists() && !part.delete()) Log.w(TAG, "can't remove " + part);
-            if (!cancel) fail("The copy stopped: " + e.getMessage());
-        }
-    }
-
-    private void fail(String why) {
-        runOnUiThread(() -> {
-            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-            bar.setVisibility(View.GONE);
-            choose.setEnabled(true);
-            choose.setAlpha(1f);
-            say(why, true);
-        });
     }
 }

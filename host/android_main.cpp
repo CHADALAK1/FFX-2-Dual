@@ -3,7 +3,9 @@
 // (host/main.cpp, compiled with -Dmain=ps2_host_main for Android).
 //
 // Everything lives in the app's own external files folder, which needs no storage permission and which adb can write:
-//   /sdcard/Android/data/<package>/files/disc.iso    the player's own disc image (copied there once)
+//   /sdcard/Android/data/<package>/files/disc.iso    the player's own disc image, when it was copied there (adb push)
+// Otherwise the disc is the image the player chose in the app's setup screen (SetupActivity): DualActivity opens it and passes
+// PS2_DISC=fd:<n>, as the app may read that file through the descriptor Android gave it but not open it by its path.
 //   /sdcard/Android/data/<package>/files/game.ps2    the memory card
 //   /sdcard/Android/data/<package>/files/logs/       the runner's logs (window runs keep a log in the game folder)
 
@@ -31,7 +33,7 @@ bool exists(const std::string &path) {
 // A missing or unreadable disc image: say where it goes instead of failing quietly.
 void explain_missing_disc(const std::string &files) {
     const std::string text =
-        "No disc image found.\n\nCopy your own disc image to:\n" + files + "/disc.iso\n\n"
+        "No disc image found.\n\nOpen the app from its icon and choose your disc image, or copy it to:\n" + files + "/disc.iso\n\n"
         "From a PC with adb:\nadb push disc.iso " + files + "/disc.iso";
     __android_log_print(ANDROID_LOG_ERROR, "ps2run", "%s", text.c_str());
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "PS2 Native", text.c_str(), nullptr);
@@ -46,10 +48,14 @@ extern "C" int SDL_main(int, char **) {
         return 1;
     }
     const std::string files = external;
-    const std::string disc = files + "/disc.iso";
+    std::string disc = files + "/disc.iso";
     if (!exists(disc)) {
-        explain_missing_disc(files);
-        return 1;
+        const char *chosen = std::getenv("PS2_DISC");  // fd:<n> from DualActivity: the image chosen in the setup screen
+        if (!chosen || !*chosen) {
+            explain_missing_disc(files);
+            return 1;
+        }
+        disc = chosen;
     }
     chdir(files.c_str());  // relative paths the runner makes (logs, states) land in the files folder
 

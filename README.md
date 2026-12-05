@@ -220,11 +220,11 @@ configures `build/android-ffx`; configure it again with `-DPS2_SDL2_SOURCE=<SDL2
 game's translated code, so keep it on your own devices.
 
 **The disc:** copy your disc image (`.iso`) to the device, for example into Download. The first time the app starts it
-asks for it: press *Choose your disc image* and pick the file. The app checks that it is the US disc, copies it into
-its own folder (about 4.5 GB; a few seconds on the Thor) and starts the game. The file you picked stays where it was;
-delete it to get the space back. With a PC and adb the image can go straight into place:
-`adb push disc.iso /sdcard/Android/data/com.ps2native.ffx/files/disc.iso`. The memory card (`game.ps2`), `keys.ini`
-and the logs are in that folder too.
+asks for it: press *Choose your disc image* and pick the file. The app checks that it is the US disc and plays it from
+where it is, without copying it, and remembers it for the next start. Leave the file there: if it is moved, renamed or
+deleted, the app asks for it again. With a PC and adb the image can also go into the app's own folder, which the app
+looks in first: `adb push disc.iso /sdcard/Android/data/com.ps2native.ffx/files/disc.iso`. The memory card
+(`game.ps2`), `keys.ini` and the logs are in that folder too.
 
 ## Playing
 

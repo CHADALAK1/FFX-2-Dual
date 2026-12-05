@@ -8,10 +8,15 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <set>
 #include <string_view>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace ps2::disc {
 
@@ -118,7 +123,16 @@ bool open(const std::string &path) {
         }
         return true;
     }
-    std::FILE *file = os::open(path, "rb");
+    std::FILE *file = nullptr;
+#if !defined(_WIN32)
+    // "fd:<n>": an image the host already holds open. Android's file picker gives the app an open file, not a path it may open
+    // itself (host/android_main.cpp). Each open reads its own copy of the descriptor, so closing the image leaves the host's.
+    if (path.rfind("fd:", 0) == 0) {
+        const int fd = dup(std::atoi(path.c_str() + 3));
+        if (fd >= 0 && !(file = fdopen(fd, "rb"))) close(fd);
+    } else
+#endif
+        file = os::open(path, "rb");
     if (!file) return false;
 #if defined(_WIN32)
     const long long end = _fseeki64(file, 0, SEEK_END) == 0 ? _ftelli64(file) : -1;

@@ -110,9 +110,29 @@ public class DualActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        openChosenDisc();  // before SDL starts the game, which reads PS2_DISC
         super.onCreate(savedInstanceState);  // loads libSDL2.so and libmain.so: the native methods above are there from here on
         nativeReady = true;
         showOnSecondScreen();
+    }
+
+    private static int discFd = -1;  // the chosen disc image, open for as long as the process lives
+
+    /** With no disc.iso in the files folder, opens the image chosen in SetupActivity and hands it to the game as PS2_DISC=fd:n
+     *  (host/android_main.cpp): the app may read that file through the descriptor Android gives it, not open it by its path. */
+    private void openChosenDisc() {
+        if (discFd >= 0 || SetupActivity.discFile(this).isFile()) return;
+        final android.net.Uri uri = SetupActivity.chosenDisc(this);
+        if (uri == null) return;
+        try {
+            final android.os.ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
+            if (pfd == null) return;
+            discFd = pfd.detachFd();
+            android.system.Os.setenv("PS2_DISC", "fd:" + discFd, true);
+            Log.i(TAG, "disc image " + uri + " as fd " + discFd);
+        } catch (Exception e) {
+            Log.w(TAG, "can't open the chosen disc image " + uri, e);  // the game then says there is no disc
+        }
     }
 
     private void showOnSecondScreen() {
