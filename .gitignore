@@ -61,6 +61,8 @@ __pycache__/
 *.webm
 *.avi
 *.mkv
+# The app's launcher icon.
+!/android/res/mipmap-*/ic_launcher.png
 
 # Per-lane git worktrees, and the old fork clone until it is removed.
 /wt/

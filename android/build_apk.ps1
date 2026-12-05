@@ -41,8 +41,10 @@ Invoke-Tool "$Jdk\bin\jar.exe" @('--create', '--file', "$out\classes.jar", '-C',
 Invoke-Tool "$bt\d8.bat" @('--release', '--min-api', '33', '--lib', $jar, '--output', "$out\dex", "$out\classes.jar")
 
 Write-Host '== manifest and resources'
+# android\res: the launcher icon (mipmap-*/ic_launcher.png, 48 to 192 pixels)
+Invoke-Tool "$bt\aapt2.exe" @('compile', '--dir', "$PSScriptRoot\res", '-o', "$out\res.zip")
 Invoke-Tool "$bt\aapt2.exe" @('link', '-o', "$out\base.apk", '-I', $jar, '--manifest', "$PSScriptRoot\AndroidManifest.xml",
-    '--min-sdk-version', '33', '--target-sdk-version', '33')
+    '-R', "$out\res.zip", '--min-sdk-version', '33', '--target-sdk-version', '33')
 
 Write-Host '== native libraries'
 Invoke-Tool $strip @('-o', "$out\apk\lib\arm64-v8a\libmain.so", "$native\libmain.so")
