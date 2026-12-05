@@ -23,7 +23,8 @@ without pausing the game: the top screen keeps playing while you look things up 
 - **Map:** the area you are in, from above, with where you are and where to go next. It can follow you or show the
   whole area.
 - **Battle panel:** in battle the lower screen shows the active character's commands as buttons. Lists such as Skill or
-  Black Magic and the target choice come down there too, so you can fight by touch.
+  Black Magic and the target choice come down there too, so you can fight by touch. Above them are the party's HP and MP
+  and each enemy's HP, with the elements it absorbs, is immune to, halves or is weak to.
 - **Airship:** talk to Cid on the bridge and the lower screen shows Spira with every destination. Tap one and the game's
   own destination screen moves to it; tap it again (or *Fly*) to go. *Password* and *Search* are a tap away too.
 - **Checklist** (on the Airship page): what's still out there and where to find it, with the airship destination for
@@ -38,6 +39,10 @@ without pausing the game: the top screen keeps playing while you look things up 
 ![The game's airship destinations on top, the app's map of Spira below](docs/screenshots/dual-airship.jpg)
 
 ![The Sphere Grid on the lower screen](docs/screenshots/dual-sphere-grid.jpg)
+
+![A battle in the Calm Lands: the game's command menu on top, the battle panel below](docs/screenshots/dual-battle.jpg)
+
+![A blitzball match: the game's breakthrough menu on top, the pool from above below](docs/screenshots/dual-blitzball.jpg)
 
 | | |
 |:---:|:---:|
