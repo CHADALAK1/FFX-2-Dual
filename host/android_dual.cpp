@@ -169,7 +169,8 @@ JNIEXPORT jlong JNICALL Java_com_ps2native_ffx_DualActivity_nativeGuestResult(JN
 // Off: the game's menu stays on the main screen even when the rule says it is open.
 JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeRouteMenu(JNIEnv *, jclass, jboolean on) { g_route_enabled.store(on == JNI_TRUE); }
 
-// Widescreen. path: widescreen.txt in the app's folder, patches in the --patches format (place address bytes value, hex) that make the
+// Widescreen. path: widescreen.txt in the app's folder, patches in the --patches format (place address bytes value, hex, and an optional
+// value to put back when switched off, for a place the game sets up once from code the patch changes) that make the
 // game draw 16:9; the build translates a widescreen patch's instructions both ways behind a switch word one of the lines writes
 // (games/<name>/toggles.txt, eerecomp --toggles), so no patch is part of the app. On: the lines are written every vertical blank and the
 // main screen shows the picture 16:9; off: the game's own values come back. False when the file is missing or has no lines.

@@ -1160,14 +1160,25 @@ bool parse_press(const std::string &spec, Press &press) {
     return true;
 }
 
+// A line each: place address bytes value, then for live patches an optional value to put back when they are switched off (see
+// Patch::off). Lines that do not read as that are skipped.
 bool read_patches(const std::string &path, std::vector<Patch> &out) {
     std::FILE *f = os::open(path, "r");
     if (!f) return false;
-    unsigned place = 0, bytes = 0;
-    unsigned long address = 0;
-    unsigned long long value = 0;
-    while (std::fscanf(f, "%u %lx %u %llx", &place, &address, &bytes, &value) == 4)
-        out.push_back({static_cast<std::uint8_t>(place), static_cast<std::uint8_t>(bytes), static_cast<std::uint32_t>(address), value});
+    char line[256];
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned place = 0, bytes = 0;
+        unsigned long address = 0;
+        unsigned long long value = 0, off = 0;
+        const int fields = std::sscanf(line, "%u %lx %u %llx %llx", &place, &address, &bytes, &value, &off);
+        if (fields < 4) continue;
+        Patch p{static_cast<std::uint8_t>(place), static_cast<std::uint8_t>(bytes), static_cast<std::uint32_t>(address), value};
+        if (fields == 5) {
+            p.off = off;
+            p.has_off = true;
+        }
+        out.push_back(p);
+    }
     std::fclose(f);
     return true;
 }
@@ -1198,6 +1209,8 @@ std::uint64_t sized(std::uint64_t value, unsigned bytes) { return bytes >= 8 ? v
 // whenever the place no longer holds the patch's value at a vertical blank: the game wrote it since the last one. They can be switched
 // on before the game has set a place up (at the start, from the setting kept from last time), and the first value is then not the
 // game's: FFX's widescreen ratio at 0x311344 is 0 in the ELF and set when the game starts, and putting the 0 back drew nothing.
+// A place the game sets up once from code the patch changes (FFX's horizontal scales, written at the start by a toggled routine)
+// holds the patch's value from the game itself, so its line says what to put back (Patch::off).
 void apply_live_patches() {
     const bool wanted = g_live_wanted.load(std::memory_order_relaxed);
     if (!wanted && !g_live_applied) return;
@@ -1215,7 +1228,7 @@ void apply_live_patches() {
     }
     for (std::size_t i = 0; i < g_live.size() && i < g_live_before.size(); ++i) {
         const Patch &p = g_live[i];
-        if (load_sized(p.address, p.bytes) == sized(p.value, p.bytes)) store_sized(p.address, p.bytes, g_live_before[i]);
+        if (load_sized(p.address, p.bytes) == sized(p.value, p.bytes)) store_sized(p.address, p.bytes, p.has_off ? p.off : g_live_before[i]);
     }
     g_live_applied = false;
 }

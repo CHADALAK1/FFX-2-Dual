@@ -28,6 +28,9 @@ struct Patch {
     std::uint8_t bytes;
     std::uint32_t address;
     std::uint64_t value;
+    // Live patches only (set_live_patches): what switching them off puts back, when the line gives it; else what the game keeps there.
+    bool has_off = false;
+    std::uint64_t off = 0;
 };
 
 struct AxisPress {
@@ -184,9 +187,9 @@ bool load_patches(const std::string &path);
 bool read_patches(const std::string &path, std::vector<Patch> &out);  // the same file format, into `out` (false: no such file)
 // Patches the host switches on and off while the game runs: a setting such as a widescreen patch whose instructions the build
 // translated both ways (eerecomp --toggles) behind a switch word that one of these writes. While they are on, every vertical blank
-// writes them (the game may write the same places); switching them off puts back, once, what the game keeps in each place (what it
-// held when they were switched on, or what the game wrote there since), where it still holds the patch's value. Any thread may call
-// these; the writes happen on the game's thread.
+// writes them (the game may write the same places); switching them off puts back, once, the line's off value or else what the game
+// keeps in each place (what it held when they were switched on, or what the game wrote there since), where it still holds the patch's
+// value. Any thread may call these; the writes happen on the game's thread.
 void set_live_patches(std::vector<Patch> patches);
 void switch_live_patches(bool on);
 bool live_patches_on();
