@@ -724,6 +724,11 @@ final class FfxMenu extends FrameLayout {
 
         // the blitzball page: the pool from above, beside the score, the clock and the numbers of the player with the ball
         blitzPage = page("Blitzball");
+        // no Back: the page is up for the whole match and goes by itself when the match ends (the bar keeps Back's height)
+        final LinearLayout blitzBar = (LinearLayout) blitzPage.getChildAt(0);
+        blitzBar.removeViewAt(0);
+        blitzBar.setMinimumHeight(64);
+        blitzBar.getChildAt(0).setPadding(8, 0, 0, 0);
         LinearLayout blitzBody = new LinearLayout(context);
         blitzBody.setOrientation(LinearLayout.HORIZONTAL);
         blitzPool = new BlitzPool(context);
