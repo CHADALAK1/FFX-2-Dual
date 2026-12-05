@@ -1131,13 +1131,34 @@ Range pages(std::uint32_t bp, std::uint32_t bw, std::uint32_t psm, int x0, int y
     return r;
 }
 
-void mark_rendered(const Range &r) {
-    for (std::uint64_t at = r.lo; at < r.hi; at += 8192) g_rendered[(at >> 13) & 511u] = true;
+// A texture made of the upper byte of 32-bit words (PSMT8H, PSMT4HL, PSMT4HH), and a format whose writes keep that byte (a PSMCT24 colour or
+// PSMZ24 depth value is written with a 24-bit mask, write_frame and depth_store in gs.wgsl). FFX keeps its 8-bit textures in the upper byte of its
+// 24-bit colour and depth buffers: drawing the picture there leaves them as they were uploaded.
+bool upper_byte(std::uint32_t psm) { return psm == PSMT8H || psm == PSMT4HL || psm == PSMT4HH; }
+bool keeps_upper_byte(std::uint32_t psm) { return psm == PSMCT24 || psm == PSMZ24; }
+
+// g_rendered_high: the page's upper bytes were drawn (a draw in a format that writes them, a local copy, a loaded state whose samples differ there).
+// What an upper-byte texture there holds is then a picture too; after 24-bit draws alone it is still what was uploaded, the same in every sample.
+bool g_rendered_high[512] = {};
+
+void mark_rendered(const Range &r, bool upper = true) {
+    for (std::uint64_t at = r.lo; at < r.hi; at += 8192) {
+        g_rendered[(at >> 13) & 511u] = true;
+        if (upper) g_rendered_high[(at >> 13) & 511u] = true;
+    }
 }
 
 bool rendered(const Range &r) {
     for (std::uint64_t at = r.lo; at < r.hi; at += 8192)
         if (g_rendered[(at >> 13) & 511u]) return true;
+    return false;
+}
+
+// Whether a texture of format `psm` in the pages of `r` reads a picture the GS drew: for an upper-byte texture only draws that wrote upper bytes count.
+bool rendered(std::uint32_t psm, const Range &r) {
+    if (!upper_byte(psm)) return rendered(r);
+    for (std::uint64_t at = r.lo; at < r.hi; at += 8192)
+        if (g_rendered_high[(at >> 13) & 511u]) return true;
     return false;
 }
 
@@ -1181,23 +1202,28 @@ struct Identities {
     std::uint64_t touched[512] = {};                         // the last write of any kind into the page
     std::uint64_t block_write[512] = {};                     // the last write of a block's own number in the page
     bool page_drawn[512] = {};
+    // The same for the upper bytes of the words (upper-byte textures, upper_byte): a 24-bit draw (keeps_upper_byte) leaves these as they were.
+    std::uint64_t high[512] = {}, high_seq[512] = {}, high_touched[512] = {};
+    bool high_drawn[512] = {};
     std::uint64_t seq = 0, fresh = 0;
     std::vector<std::array<std::uint64_t, 32>> slot;  // palette slots: the number of each group of 16 entries
 } g_id;
 
 std::uint64_t fresh_id() { return mix64(0xF7E5Bull, ++g_id.fresh) | 1; }
 
-inline std::uint64_t block_id(std::uint32_t b, bool &drawn) {
+// `upper`: the number of the block's upper bytes, for an upper-byte texture (a page number only from writes that reached them).
+inline std::uint64_t block_id(std::uint32_t b, bool &drawn, bool upper = false) {
     const std::uint32_t p = b >> 5;
-    if (g_id.page_seq[p] > g_id.block_seq[b]) {
-        drawn = drawn || g_id.page_drawn[p];
-        return mix64(g_id.page[p], b);
+    if ((upper ? g_id.high_seq[p] : g_id.page_seq[p]) > g_id.block_seq[b]) {
+        drawn = drawn || (upper ? g_id.high_drawn[p] : g_id.page_drawn[p]);
+        return mix64(upper ? g_id.high[p] : g_id.page[p], b);
     }
     return g_id.block[b];
 }
 
-// Every page the bytes lo .. hi - 1 lie in gets a new number.
-void stamp_pages(const Range &r, bool drawn) {
+// Every page the bytes lo .. hi - 1 lie in gets a new number; `upper` false: a write that keeps the upper bytes (keeps_upper_byte), whose number
+// stays.
+void stamp_pages(const Range &r, bool drawn, bool upper = true) {
     if (r.hi <= r.lo) return;
     const std::uint64_t first = r.lo >> 13, last = (r.hi - 1) >> 13;
     for (std::uint64_t q = first; q <= last && q - first < 512; ++q) {
@@ -1205,6 +1231,11 @@ void stamp_pages(const Range &r, bool drawn) {
         g_id.page[p] = fresh_id();
         g_id.page_seq[p] = g_id.touched[p] = ++g_id.seq;
         g_id.page_drawn[p] = drawn;
+        if (upper) {
+            g_id.high[p] = g_id.page[p];
+            g_id.high_seq[p] = g_id.high_touched[p] = g_id.seq;
+            g_id.high_drawn[p] = drawn;
+        }
     }
 }
 
@@ -1249,7 +1280,7 @@ bool id_upload(const std::uint32_t *rec, std::uint64_t content) {
         if (!full || drawn || prev != next) changed = true;
         g_id.block[b] = next;
         g_id.block_seq[b] = ++g_id.seq;
-        g_id.touched[b >> 5] = g_id.block_write[b >> 5] = g_id.seq;
+        g_id.touched[b >> 5] = g_id.high_touched[b >> 5] = g_id.block_write[b >> 5] = g_id.seq;
     });
     return changed;
 }
@@ -1314,13 +1345,17 @@ std::unordered_map<std::uint64_t, TexMemo> g_tex_memo;
 
 bool texture_id(const std::uint32_t *w, std::uint64_t &ident) {
     const std::uint64_t key = mix64(mix64(mix64(w[12], w[13]), w[14]), w[15]);
+    // an upper-byte texture follows the numbers of the upper bytes (the key has the format, so it has a memo of its own)
+    const bool upper = upper_byte(w[14]);
+    const bool *page_drawn = upper ? g_id.high_drawn : g_id.page_drawn;
+    const std::uint64_t *page_seq = upper ? g_id.high_seq : g_id.page_seq, *touched = upper ? g_id.high_touched : g_id.touched;
     auto it = g_tex_memo.find(key);
     if (it != g_tex_memo.end()) {
         const TexMemo &m = it->second;
         bool valid = true;
         for (std::uint16_t p : m.pages) {
-            if (g_id.page_drawn[p] && g_id.page_seq[p] > g_id.block_write[p]) return false;  // every block of the page is drawn
-            valid = valid && g_id.touched[p] <= m.seq;
+            if (page_drawn[p] && page_seq[p] > g_id.block_write[p]) return false;  // every block of the page is drawn
+            valid = valid && touched[p] <= m.seq;
         }
         if (valid) {
             ident = m.ident;
@@ -1338,7 +1373,7 @@ bool texture_id(const std::uint32_t *w, std::uint64_t &ident) {
     const std::uint32_t tw = w[15] & 0xFFu, th = w[15] >> 8;
     const std::uint32_t *f = w + 25;  // the texture's format words (fmt_words)
     for_cells(f, 0, 0, (1u << tw) - 1, (1u << th) - 1, [&](std::uint32_t b, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
-        h = mix64(h, block_id(b, drawn));
+        h = mix64(h, block_id(b, drawn, upper));
         const std::uint16_t p = static_cast<std::uint16_t>(b >> 5);
         if (m.pages.empty() || m.pages.back() != p) m.pages.push_back(p);
     });
@@ -2738,7 +2773,7 @@ void plan_decodes(std::uint32_t prims) {
             };
             if (cache && tw <= 10 && th <= 10) {
                 std::uint64_t ident;
-                if (texture_id(w, ident) && !(g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1)))) {
+                if (texture_id(w, ident) && !(g_scale > 1 && rendered(w[14], pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1)))) {
                     if (!force) ++g_dec_count.asked;
                     std::uint32_t key[8];
                     key_of(w, key);
@@ -2792,7 +2827,7 @@ void plan_decodes(std::uint32_t prims) {
                 }
             }
             // a picture (or no room): decoded for this submit only, after the kept part; never an upscaled picture the GS drew (its samples)
-            if (g_scale > 1 && rendered(pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1))) continue;
+            if (g_scale > 1 && rendered(w[14], pages(w[12], w[13], w[14], 0, 0, (1 << tw) - 1, (1 << th) - 1))) continue;
             if (!big && !force) {
                 held(words);
                 continue;
@@ -2846,6 +2881,9 @@ std::uint32_t snapshot_batch(std::uint32_t prims, std::uint32_t &lo, std::uint32
         const std::uint32_t *mip = b.any_mip && (rec[0] + 1) * kMipWords <= b.mips.size() ? b.mips.data() + rec[0] * kMipWords : nullptr;
         const std::uint32_t top = mip ? mip_top_of(mip) : 0u;
         if (!(setup[0] & 2u) || (!top && reads_own_word(rec, setup))) continue;
+        // a decoded copy (plan_decodes ran) is all the draw program reads of a texture without mip levels: it was made from memory as it was
+        // before the batch (FFX's field: the 8-bit textures in the upper byte of the 24-bit frame it draws, 2.9 million words a picture at 2x)
+        if (!top && setup[24] != 0xFFFFFFFFu) continue;
         int u0, v0, u1, v1;
         if (top) {  // a shape that reads mip levels: the whole of every level it can reach (mip_range), never a rectangle of pages
             u0 = v0 = 0;
@@ -3105,11 +3143,12 @@ void flush_batch() {
         job->param = param;
         job->command = static_cast<std::uint32_t>(g_commands.size() - 1);
     }
-    mark_rendered(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy));
-    if (b.zwrite) mark_rendered(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy));
+    // (a 24-bit colour or depth buffer leaves the upper bytes, and the upper-byte textures there, as they were)
+    mark_rendered(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), !keeps_upper_byte(b.fpsm));
+    if (b.zwrite) mark_rendered(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy), !keeps_upper_byte(b.zpsm));
     if (g_dec_on) {  // the decode cache: this batch's decodes saw memory as it was, its draws are writers
-        stamp_pages(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), true);
-        if (b.zwrite) stamp_pages(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy), true);
+        stamp_pages(pages(b.fbp, b.fbw, b.fpsm, b.minx, b.miny, b.maxx, b.maxy), true, !keeps_upper_byte(b.fpsm));
+        if (b.zwrite) stamp_pages(pages(b.zbp, b.fbw, b.zpsm, b.minx, b.miny, b.maxx, b.maxy), true, !keeps_upper_byte(b.zpsm));
     }
     if (hwcache::g_on) {  // the texture cache (hwcache.hpp): this batch reads its textures as they are now, then its draws are writers
         if (hwcache::counting()) hwcache::batch_textures(b.setups.data(), static_cast<std::uint32_t>(b.setups.size() / kSetupWords), kSetupWords);
@@ -3432,7 +3471,9 @@ void finish_image_if_done() {
     im.active = false;
     im.pending.clear();
     const std::uint32_t psm = im.dpsm;
-    if (psm != PSMCT32 && psm != PSMCT16 && psm != PSMCT16S && psm != PSMT8 && psm != PSMT4 && psm != PSMZ32 && psm != PSMZ16 && psm != PSMZ16S) return;
+    // (an 8H upload writes the whole upper byte of its words, and only that: their pictures for upper-byte textures, g_rendered_high)
+    const bool whole = psm == PSMCT32 || psm == PSMCT16 || psm == PSMCT16S || psm == PSMT8 || psm == PSMT4 || psm == PSMZ32 || psm == PSMZ16 || psm == PSMZ16S;
+    if (!whole && psm != PSMT8H) return;
     std::uint32_t pw, ph;
     page_size(psm, pw, ph);
     // every page the upload touches, even in part: a texture sheet smaller than a page (Urban Reign's 128 x 64 4-bit button icons, put
@@ -3440,8 +3481,11 @@ void finish_image_if_done() {
     const std::uint32_t per_row = std::max<std::uint32_t>(1, im.dbw * 64 / pw), rows = im.rrw ? im.total / im.rrw : 0;
     if (!rows) return;
     for (std::uint32_t py = im.dsay / ph; py <= (im.dsay + rows - 1) / ph; ++py)
-        for (std::uint32_t px = im.dsax / pw; px <= (im.dsax + im.rrw - 1) / pw; ++px)
-            g_rendered[((im.dbp * 256 + (px + py * per_row) * 8192) >> 13) & 511u] = false;
+        for (std::uint32_t px = im.dsax / pw; px <= (im.dsax + im.rrw - 1) / pw; ++px) {
+            const std::uint32_t page = ((im.dbp * 256 + (px + py * per_row) * 8192) >> 13) & 511u;
+            if (whole) g_rendered[page] = false;
+            g_rendered_high[page] = false;
+        }
 }
 
 void flush_image() {
@@ -5735,13 +5779,16 @@ void draw(const State &st, const Vertex *v, int count) {
     }
     // Upscaled, a bilinear texture the GS drew itself (a copy of the picture for an effect) holds SCALE x SCALE samples per texel: the
     // shader then filters between those samples instead of between whole texels (kUpscaledSource, sample_upscaled in gs.wgsl). Only
-    // the texels this shape reads count: a big texture may reach round to the frame buffer without reading it.
+    // the texels this shape reads count: a big texture may reach round to the frame buffer without reading it. An upper-byte texture is a
+    // picture only where upper bytes were drawn: FFX's 8-bit textures in the upper byte of its 24-bit buffers are uploaded texels, the same in
+    // every sample (so they are decoded at the texture's own size and filtered between texels, as at 1x).
     if (g_scale > 1 && (flags & 2u) && (flags & 16384u)) {
         int rect[4];
         if (texel_rect(setup, v, count, prim, fst, rect)) {
             const Range used = region(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3]);
-            if (rendered(pages(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3])) ||
-                (!b.prims.empty() && used.overlaps(b.fb_range.lo, b.fb_range.hi))) {
+            const bool fb_untouched = upper_byte(setup[14]) && keeps_upper_byte(setup[3]);  // (setup word 3: the batch's frame format)
+            if (rendered(setup[14], pages(setup[12], setup[13], setup[14], rect[0], rect[1], rect[2], rect[3])) ||
+                (!b.prims.empty() && !fb_untouched && used.overlaps(b.fb_range.lo, b.fb_range.hi))) {
                 rec[1] |= kUpscaledSource;
                 b.upscaled = true;
             }
@@ -6072,7 +6119,7 @@ bool trip_restore(std::uint32_t slot, std::uint32_t offset, std::uint32_t bytes)
     // the caches as after a write: at 1x as after the upload (its samples are all one), scaled as after a local copy (they may differ)
     const Range r{offset, static_cast<std::uint64_t>(offset) + bytes};
     if (g_scale == 1)
-        for (std::uint64_t at = r.lo; at < r.hi; at += 8192) g_rendered[(at >> 13) & 511u] = false;
+        for (std::uint64_t at = r.lo; at < r.hi; at += 8192) g_rendered[(at >> 13) & 511u] = g_rendered_high[(at >> 13) & 511u] = false;
     else mark_rendered(r);
     if (g_dec_on) stamp_pages(r, g_scale != 1);
     return true;
@@ -6126,15 +6173,20 @@ void write_state(const std::vector<std::uint32_t> &vram, std::uint32_t scale, co
     }
     // A page counts as drawn by the GS when its samples differ within a texel; one that is the same in all of them was uploaded (or
     // is flat, which reads the same either way).
+    // The same for the upper bytes alone (g_rendered_high).
     std::fill(std::begin(g_rendered), std::end(g_rendered), false);
+    std::fill(std::begin(g_rendered_high), std::end(g_rendered_high), false);
     if (from == to && to > 1 && vram.size() == words * to)
         for (std::size_t page = 0; page < 512; ++page)
-            for (std::size_t w = page * 2048; w < (page + 1) * 2048 && !g_rendered[page]; ++w)
-                for (std::uint32_t k = 1; k < to; ++k)
-                    if (vram[w * to + k] != vram[w * to]) {
-                        g_rendered[page] = true;
+            for (std::size_t w = page * 2048; w < (page + 1) * 2048 && !g_rendered_high[page]; ++w)
+                for (std::uint32_t k = 1; k < to; ++k) {
+                    const std::uint32_t diff = vram[w * to + k] ^ vram[w * to];
+                    if (diff) g_rendered[page] = true;
+                    if (diff >> 24) {
+                        g_rendered_high[page] = true;
                         break;
                     }
+                }
     if (from == to && vram.size() == words * to) {
         wgpuQueueWriteBuffer(g_queue, g_vram, 0, vram.data(), vram.size() * 4);
     } else {
