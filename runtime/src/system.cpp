@@ -1175,7 +1175,7 @@ bool read_patches(const std::string &path, std::vector<Patch> &out) {
 namespace {
 std::mutex g_live_mutex;
 std::vector<Patch> g_live;                // the set (set_live_patches)
-std::vector<std::uint64_t> g_live_before; // what each place held when they were switched on
+std::vector<std::uint64_t> g_live_before; // what the game keeps in each place (what switching off puts back)
 std::atomic<bool> g_live_wanted{false};
 std::atomic<bool> g_live_applied{false};  // written on the game thread (and by set_live_patches)
 
@@ -1194,18 +1194,23 @@ void store_sized(std::uint32_t address, unsigned bytes, std::uint64_t value) {
 
 std::uint64_t sized(std::uint64_t value, unsigned bytes) { return bytes >= 8 ? value : value & ((1ull << (bytes * 8)) - 1); }
 
-// Each vertical blank, after the patches of --patches.
+// Each vertical blank, after the patches of --patches. What the game keeps in a place is taken when they are switched on, and again
+// whenever the place no longer holds the patch's value at a vertical blank: the game wrote it since the last one. They can be switched
+// on before the game has set a place up (at the start, from the setting kept from last time), and the first value is then not the
+// game's: FFX's widescreen ratio at 0x311344 is 0 in the ELF and set when the game starts, and putting the 0 back drew nothing.
 void apply_live_patches() {
     const bool wanted = g_live_wanted.load(std::memory_order_relaxed);
     if (!wanted && !g_live_applied) return;
     std::lock_guard lock(g_live_mutex);
-    if (wanted && !g_live_applied) {
-        g_live_before.clear();
-        for (const Patch &p : g_live) g_live_before.push_back(load_sized(p.address, p.bytes));
-        g_live_applied = true;
-    }
     if (wanted) {
-        for (const Patch &p : g_live) store_sized(p.address, p.bytes, p.value);
+        g_live_before.resize(g_live.size());
+        for (std::size_t i = 0; i < g_live.size(); ++i) {
+            const Patch &p = g_live[i];
+            const std::uint64_t now = load_sized(p.address, p.bytes);
+            if (!g_live_applied || now != sized(p.value, p.bytes)) g_live_before[i] = now;
+            store_sized(p.address, p.bytes, p.value);
+        }
+        g_live_applied = true;
         return;
     }
     for (std::size_t i = 0; i < g_live.size() && i < g_live_before.size(); ++i) {
