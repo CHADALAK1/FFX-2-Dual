@@ -14,8 +14,12 @@ import java.util.List;
  *    CREST_BIT[character] the crest (the sigil the next bit), 50 Blossom Crown, 51 Flower Scepter
  *  - ARENA: the Monster Arena's captures, a byte per fiend (how many are caught, up to 10); the fiends of each area are as the
  *    FFX TAS (github.com/shenef/FFX-TAS, memory/main.py) lists them; the save editor's "capture all" fills the same 104 bytes
- *  - OVERDRIVES: Auron's overdrives learned (bits: OD_SHOOTING_STAR, OD_BANISHING_BLADE, OD_TORNADO), learned at 1, 3 and 10
- *    Jecht Spheres; the spheres themselves are not counted where this knows of
+ *  - JECHT_FLAGS: the Jecht Spheres found in the field, a bit each, and JECHT_COUNT how many (FFXDataParser's
+ *    JechtSpheresFoundFlags and JechtSpheresCollectedCount, save data 0xC7C and 0xC7F, which sits at SAVE + 0x40 + its index:
+ *    checked on the Celestial Mirror and Jecht Shot flags). The story's first sphere is key item 32 and not one of these bits:
+ *    file 02, late in the game, has bits 0-8 set and a count of 9, the 9 field spheres, so 10 in all. Which bit is which place
+ *    isn't known, so the list says how many are left, not which. Auron learns his overdrives at 1, 3 and 10.
+ *  - the Dark Aeons are only in the International and PAL versions; this US version (SLUS-20312) has none to list
  *  - an aeon has joined when its character block's JOINED byte is 0x11 (FfxMenu)
  *  - a celestial weapon is a gear entry whose name is the first of the game's gear names (name id 0: Caladbolg for Tidus, Nirvana
  *    for Yuna...) on a character's weapon; at full power it has Break Damage Limit and no longer No AP
@@ -23,10 +27,10 @@ import java.util.List;
  */
 final class Checklist {
     static final int SAVE = 0x3162A0;  // the save editor's offset 0 in the game's memory
-    static final int KEY_ITEMS = SAVE + 17612, KEY_BYTES = 8, ARENA = SAVE + 16972, ARENA_FIENDS = 104, OVERDRIVES = SAVE + 15788;
-    static final int BIT_CLOUDY = 2, BIT_CELESTIAL = 3, BIT_PRIMER = 4, PRIMERS = 26, BIT_CROWN = 50, BIT_SCEPTER = 51;
+    static final int KEY_ITEMS = SAVE + 17612, KEY_BYTES = 8, ARENA = SAVE + 16972, ARENA_FIENDS = 104;
+    static final int JECHT_FLAGS = SAVE + 0x40 + 0xC7C, JECHT_COUNT = SAVE + 0x40 + 0xC7F;
+    static final int BIT_CLOUDY = 2, BIT_CELESTIAL = 3, BIT_PRIMER = 4, PRIMERS = 26, BIT_JECHT = 32, BIT_CROWN = 50, BIT_SCEPTER = 51;
     static final int[] CREST_BIT = {35, 37, 39, 42, 44, 46, 48};
-    static final int OD_SHOOTING_STAR = 4, OD_BANISHING_BLADE = 6, OD_TORNADO = 7;
     static final int NO_AP = 0x8014, BREAK_DAMAGE_LIMIT = 0x8019;
     static final int GEAR_NAME = 0, GEAR_EXISTS = 2, GEAR_OWNER = 4, GEAR_KIND = 5, GEAR_ABILITIES = 14;
 
@@ -143,7 +147,7 @@ final class Checklist {
             final byte[] part = DualActivity.nativePeekBytes(FfxMenu.GEAR_BASE + done, Math.min(4096, gear.length - done));
             System.arraycopy(part, 0, gear, done, Math.min(part.length, gear.length - done));
         }
-        final int od = DualActivity.peek1(OVERDRIVES, 1);
+        final int jechtFlags = DualActivity.peek1(JECHT_FLAGS, 2), jechtCount = DualActivity.peek1(JECHT_COUNT, 1);
         final boolean[] aeon = new boolean[FfxMenu.AEONS.length];
         for (int i = 0; i < aeon.length; ++i)
             aeon[i] = DualActivity.peek1(FfxMenu.CHAR_BASE + (FfxMenu.AEON_FIRST + i) * FfxMenu.CHAR_SIZE + FfxMenu.JOINED, 1) == 0x11;
@@ -153,7 +157,7 @@ final class Checklist {
         out.add(celestial(keys, gear));
         out.add(aeons(keys, aeon));
         out.add(primers(keys));
-        out.add(jecht(od));
+        out.add(jecht(keys, jechtFlags, jechtCount));
         out.add(arena(arena));
         return out;
     }
@@ -231,17 +235,28 @@ final class Checklist {
         return s;
     }
 
-    private static Section jecht(int od) {
+    private static Section jecht(byte[] keys, int flags, int count) {
         Section s = new Section("Jecht Spheres");
-        final boolean tornado = (od >> OD_TORNADO & 1) != 0, blade = (od >> OD_BANISHING_BLADE & 1) != 0, star = (od >> OD_SHOOTING_STAR & 1) != 0;
-        s.progress = tornado ? "all 10" : blade ? "3 or more of 10" : star ? "1 or more of 10" : "none yet";
-        if (tornado) {
+        final boolean story = bit(keys, BIT_JECHT);
+        // the bits and the count agree on the saves seen; the larger of the two, so neither undercounts
+        final int field = Math.min(JECHT.length, Math.max(Integer.bitCount(flags & 0xFFFF), count));
+        final int found = (story ? 1 : 0) + field;
+        s.progress = found + " of 10";
+        if (found == 10) {
             s.items.add(new Item("All 10: Auron knows Tornado", "", true, false));
             return s;
         }
-        s.items.add(new Item("Auron learns " + (blade ? "Tornado at 10" : star ? "Banishing Blade at 3, Tornado at 10" : "Shooting Star at 1"),
-                "Which ones you found isn't known here; they are at these places:", false, false));
-        for (int i = 0; i < JECHT.length; ++i) s.items.add(new Item("Jecht Sphere: " + JECHT[i][0], JECHT[i][1], false, false, JECHT_PLACE[i]));
+        final String next = found < 1 ? "Shooting Star at 1" : found < 3 ? "Banishing Blade at 3 (" + (3 - found) + " to go)"
+                : "Tornado at 10 (" + (10 - found) + " to go)";
+        s.items.add(new Item("Auron learns " + next, "", false, false));
+        s.items.add(new Item("Jecht's Sphere", "Comes with the story, at Macalania Woods.", story, false));
+        if (field < JECHT.length) {
+            s.items.add(new Item("Found " + field + " of the " + JECHT.length + " in the field",
+                    "The save doesn't say which ones here; they are at these places:", false, false));
+            for (int i = 0; i < JECHT.length; ++i) s.items.add(new Item("Jecht Sphere: " + JECHT[i][0], JECHT[i][1], false, false, JECHT_PLACE[i]));
+        } else {
+            s.items.add(new Item("All " + JECHT.length + " in the field", "", true, false));
+        }
         return s;
     }
 

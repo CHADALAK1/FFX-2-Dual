@@ -42,9 +42,10 @@ Invoke-Tool "$bt\d8.bat" @('--release', '--min-api', '33', '--lib', $jar, '--out
 
 Write-Host '== manifest and resources'
 # android\res: the launcher icon (mipmap-anydpi-v26/ic_launcher.xml, the adaptive icon; mipmap-*/ic_launcher.png, 48 to 192 pixels, for launchers without)
+# and values/styles.xml (SetupActivity's see-through theme; --auto-add-overlay lets the overlay bring resources of its own)
 Invoke-Tool "$bt\aapt2.exe" @('compile', '--dir', "$PSScriptRoot\res", '-o', "$out\res.zip")
 Invoke-Tool "$bt\aapt2.exe" @('link', '-o', "$out\base.apk", '-I', $jar, '--manifest', "$PSScriptRoot\AndroidManifest.xml",
-    '-R', "$out\res.zip", '--min-sdk-version', '33', '--target-sdk-version', '33')
+    '-R', "$out\res.zip", '--auto-add-overlay', '--min-sdk-version', '33', '--target-sdk-version', '33')
 
 Write-Host '== native libraries'
 Invoke-Tool $strip @('-o', "$out\apk\lib\arm64-v8a\libmain.so", "$native\libmain.so")

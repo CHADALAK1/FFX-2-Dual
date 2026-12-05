@@ -208,6 +208,24 @@ prints. Checked on CachyOS with an NVIDIA graphics card.
 
 **macOS:** [n0madic](https://github.com/n0madic) is the macOS maintainer: builds and tests it on an Apple Silicon Mac and looks after Mac issues and pull requests. GitHub also builds every change on macOS.
 
+## Get started on Android
+
+The Android app plays Final Fantasy X, the US version (SLUS-20312), on Android 13 or newer with a Vulkan driver. It was
+made for the AYN Thor and its two screens; on a single screen it plays without the lower screen's menu.
+
+**Building the app** (on Windows, once `port.sh ffx` has made `generated/ffx`): `bash scripts/android_build.sh ffx`
+configures `build/android-ffx`; configure it again with `-DPS2_SDL2_SOURCE=<SDL2 source folder>`, run
+`ninja -C build/android-ffx main SDL2`, then `powershell -ExecutionPolicy Bypass -File android\build_apk.ps1`. That makes
+`build\ps2native-ffx.apk`: install it with `adb install build\ps2native-ffx.apk`. Like the PC builds, the app holds the
+game's translated code, so keep it on your own devices.
+
+**The disc:** copy your disc image (`.iso`) to the device, for example into Download. The first time the app starts it
+asks for it: press *Choose your disc image* and pick the file. The app checks that it is the US disc, copies it into
+its own folder (about 4.5 GB; a few seconds on the Thor) and starts the game. The file you picked stays where it was;
+delete it to get the space back. With a PC and adb the image can go straight into place:
+`adb push disc.iso /sdcard/Android/data/com.ps2native.ffx/files/disc.iso`. The memory card (`game.ps2`), `keys.ini`
+and the logs are in that folder too.
+
 ## Playing
 
 - **F1** shows all keys. They can be changed in `keys.ini` (the F1 card has a button for it).

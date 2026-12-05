@@ -35,6 +35,13 @@
             android:screenOrientation="sensorLandscape"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:preferMinimalPostProcessing="true"
+            android:exported="true" />
+        <!-- the launcher entry: starts DualActivity at once when disc.iso is in place, else asks for the disc image and copies it -->
+        <activity
+            android:name="com.ps2native.ffx.SetupActivity"
+            android:label="PS2 Native: FFX"
+            android:theme="@style/Setup"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
