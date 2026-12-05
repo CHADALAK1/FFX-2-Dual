@@ -63,6 +63,8 @@ __pycache__/
 *.mkv
 # The app's launcher icon.
 !/android/res/mipmap-*/ic_launcher*.png
+# FFX Dual's README pictures (docs/screenshots) are screenshots of the app running, added on purpose.
+!/docs/screenshots/*.jpg
 
 # Per-lane git worktrees, and the old fork clone until it is removed.
 /wt/

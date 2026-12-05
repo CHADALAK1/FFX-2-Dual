@@ -36,7 +36,7 @@ void explain_missing_disc(const std::string &files) {
         "No disc image found.\n\nOpen the app from its icon and choose your disc image, or copy it to:\n" + files + "/disc.iso\n\n"
         "From a PC with adb:\nadb push disc.iso " + files + "/disc.iso";
     __android_log_print(ANDROID_LOG_ERROR, "ps2run", "%s", text.c_str());
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "PS2 Native", text.c_str(), nullptr);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "FFX Dual", text.c_str(), nullptr);
 }
 
 }  // namespace

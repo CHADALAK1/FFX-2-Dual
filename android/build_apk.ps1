@@ -68,7 +68,9 @@ if (-not (Test-Path $keystore)) {
     Invoke-Tool "$Jdk\bin\keytool.exe" @('-genkeypair', '-keystore', $keystore, '-storepass', 'android', '-keypass', 'android',
         '-alias', 'androiddebugkey', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000', '-dname', 'CN=Android Debug,O=Android,C=US')
 }
-$apk = Join-Path $root "build\ps2native-$Game.apk"
+# FFX's app is "FFX Dual" (its label in AndroidManifest.xml), so its APK is build\ffx-dual.apk.
+$apkName = if ($Game -eq 'ffx') { 'ffx-dual' } else { "ps2native-$Game" }
+$apk = Join-Path $root "build\$apkName.apk"
 Invoke-Tool "$bt\apksigner.bat" @('sign', '--ks', $keystore, '--ks-pass', 'pass:android', '--out', $apk, "$out\aligned.apk")
 Write-Host ("built {0} ({1:0.0} MB)" -f $apk, ((Get-Item $apk).Length / 1MB))
 
