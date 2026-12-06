@@ -35,10 +35,25 @@ std::string hex(std::uint64_t v, int digits);
 fs::path exe_directory();
 bool is_file(const fs::path &p);
 
-// The compiler: PS2_VU_CXX, then a compiler\ folder next to the runner or one folder up (a player's folder with several games keeps
-// one compiler\ in program\, next to program\<game>\), then the compiler this runner was built with, then $CXX, then clang++ / g++
-// from the PATH. Empty when there is none.
+// The compiler: the host's (set_host_compiler), then PS2_VU_CXX, then a compiler\ folder next to the runner or one folder up (a player's
+// folder with several games keeps one compiler\ in program\, next to program\<game>\), then the compiler this runner was built with,
+// then $CXX, then clang++ / g++ from the PATH. Empty when there is none.
 fs::path find_compiler();
+
+// A compiler the host carries and starts its own way: the Android app has clang and lld as libraries of the APK, programs that need
+// a name to go by and their library folder (host/android_main.cpp). Set before the live translators start, it is the compiler they
+// use: each compile runs `compiler` as argv[0] = compiler_name with `flags` before the job's own, and each link runs `linker` as
+// linker_name with link_args(objects, library) in place of the compiler with -shared.
+struct HostCompiler {
+    fs::path compiler;
+    std::string compiler_name;          // clang takes its mode from its name: "clang++"
+    std::vector<std::string> flags;     // the target, the system headers and libraries, clang's own folder
+    fs::path linker;
+    std::string linker_name;            // "ld.lld"
+    std::function<std::vector<std::string>(const std::vector<fs::path> &objects, const fs::path &library)> link_args;
+    std::vector<std::string> environment;  // NAME=value, the whole environment of each process; empty: the runner's own
+};
+void set_host_compiler(HostCompiler compiler);
 
 // The shared library kind of this system: ".dll", ".dylib" or ".so".
 extern const char *const kLibraryExtension;

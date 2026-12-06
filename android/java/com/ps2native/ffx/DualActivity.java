@@ -71,7 +71,7 @@ public class DualActivity extends SDLActivity {
 
     // nativeBuildState's phases: NEVER in a build with the game code linked in
     static final int BUILD_NEVER = -1, BUILD_WAITING = 0, BUILD_COMPILING = 1, BUILD_LINKING = 2, BUILD_READY = 3, BUILD_FAILED = 4,
-            BUILD_UNPACKING = 5;
+            BUILD_UNPACKING = 5, BUILD_TRANSLATING = 6;
 
     /** One quick press for the game, as a tap of a real controller: held two frames' worth, then a short gap. */
     static void press(int mask) throws InterruptedException {
@@ -134,7 +134,7 @@ public class DualActivity extends SDLActivity {
         public void run() {
             nativeBuildState(buildState);
             final int phase = (int) buildState[0];
-            if (phase == BUILD_UNPACKING || phase == BUILD_COMPILING || phase == BUILD_LINKING) {
+            if (phase == BUILD_UNPACKING || phase == BUILD_TRANSLATING || phase == BUILD_COMPILING || phase == BUILD_LINKING) {
                 if (buildPage == null) {
                     buildPage = new BuildPage(DualActivity.this);
                     addContentView(buildPage, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));

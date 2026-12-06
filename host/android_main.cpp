@@ -37,6 +37,12 @@
 #include <string>
 #include <vector>
 
+#ifdef PS2_GAME_CODE_EXTERNAL
+#include "eerecomp_gen.hpp"  // recomp/: the translator, which the runtime carries for its live translation (ee_live.cpp)
+#include "live_build.hpp"    // runtime/src/: how the live translators start their compiler
+#include <filesystem>
+#endif
+
 int ps2_host_main(int argc, char **argv);
 
 namespace {
@@ -60,7 +66,7 @@ std::string g_files;  // the external files folder, for load_game_code
 // What the game-code build is doing, for the app's build page (DualActivity polls nativeBuildState and shows BuildPage while it
 // compiles or links). A normal build has its game code linked in and never builds.
 namespace build_state {
-enum : int { kNever = -1, kWaiting = 0, kCompiling = 1, kLinking = 2, kReady = 3, kFailed = 4, kUnpacking = 5 };
+enum : int { kNever = -1, kWaiting = 0, kCompiling = 1, kLinking = 2, kReady = 3, kFailed = 4, kUnpacking = 5, kTranslating = 6 };
 #ifdef PS2_GAME_CODE_EXTERNAL
 std::atomic<int> phase{kWaiting};
 #else
@@ -296,6 +302,29 @@ struct BuildInputs {
     std::string cc, include, gen, logs;
 };
 
+// The linker's command line (after its name) for a library of objects linked against this libmain.so, the one the clang driver itself
+// makes for clang++ -shared -nostdlib++ -fuse-ld=lld (clang++ -###) without its -rpath. cc as in BuildInputs.
+std::vector<std::string> link_args(const std::string &cc, const std::string &out, const std::string &soname, const std::vector<std::string> &objects) {
+    const std::string res = cc + "/resource", crt = cc + "/sysroot/usr/lib/aarch64-linux-android/33", rt = res + "/lib/linux";
+    const std::string builtins = rt + "/libclang_rt.builtins-aarch64-android.a";
+    std::vector<std::string> args = {"-EL", "--fix-cortex-a53-843419", "-z", "now", "-z", "relro", "-z", "max-page-size=16384",
+                                     "--use-android-relr-tags", "--pack-dyn-relocs=relr", "--hash-style=gnu", "--eh-frame-hdr",
+                                     "-m", "aarch64linux", "-shared", "-o", out, crt + "/crtbegin_so.o", "-L" + rt + "/aarch64",
+                                     "-L" + crt, "-soname", soname, "--no-undefined", "-s"};
+    args.insert(args.end(), objects.begin(), objects.end());
+    for (const std::string &a : {native_lib_dir() + "/libmain.so", builtins, std::string("-l:libunwind.a"), std::string("-ldl"),
+                                 std::string("-lm"), std::string("-lc"), builtins, std::string("-l:libunwind.a"), std::string("-ldl"),
+                                 crt + "/crtend_so.o"})
+        args.push_back(a);
+    return args;
+}
+
+// The compile flags (after clang++'s name) that make clang build for this device with the files in cc.
+std::vector<std::string> target_flags(const std::string &cc) {
+    return {"--target=aarch64-none-linux-android33", "--sysroot=" + cc + "/sysroot", "-resource-dir", cc + "/resource", "-DANDROID",
+            "-no-canonical-prefixes"};
+}
+
 // Compiles the generated game code and links it against this libmain.so into lib, with the compiler this build carries. The objects go
 // to <internal>/gamebuild; they and the logs are removed once linked. Returns what went wrong, or nothing.
 std::string build_game_code(const BuildInputs &in, const std::string &internal, const std::string &lib) {
@@ -308,7 +337,8 @@ std::string build_game_code(const BuildInputs &in, const std::string &internal, 
         if (!exists(need)) return "missing " + need;
     const std::string work = internal + "/gamebuild";
     mkdir(work.c_str(), 0700);
-    mkdir(logs.c_str(), 0775);
+    make_dirs(logs);
+    chmod(logs.c_str(), 0775);
     struct Unit {
         std::string name;
         long long bytes;
@@ -389,16 +419,10 @@ std::string build_game_code(const BuildInputs &in, const std::string &internal, 
     const double t1 = seconds();
     build_state::phase = build_state::kLinking;
 
-    // The link line the clang driver itself makes for clang++ -shared -nostdlib++ -fuse-ld=lld (clang++ -###), without its -rpath.
-    const std::string rt = res + "/lib/linux", builtins = rt + "/libclang_rt.builtins-aarch64-android.a";
-    std::vector<std::string> args = {"ld.lld", "-EL", "--fix-cortex-a53-843419", "-z", "now", "-z", "relro", "-z", "max-page-size=16384",
-                                     "--use-android-relr-tags", "--pack-dyn-relocs=relr", "--hash-style=gnu", "--eh-frame-hdr",
-                                     "-m", "aarch64linux", "-shared", "-o", lib + ".part", crt + "/crtbegin_so.o", "-L" + rt + "/aarch64",
-                                     "-L" + crt, "-soname", "libffxgame.so", "--no-undefined", "-s"};
-    for (const std::string &u : units) args.push_back(work + "/" + u + ".o");
-    for (const std::string &a : {libdir + "/libmain.so", builtins, std::string("-l:libunwind.a"), std::string("-ldl"), std::string("-lm"),
-                                 std::string("-lc"), builtins, std::string("-l:libunwind.a"), std::string("-ldl"), crt + "/crtend_so.o"})
-        args.push_back(a);
+    std::vector<std::string> objects;
+    for (const std::string &u : units) objects.push_back(work + "/" + u + ".o");
+    std::vector<std::string> args = {"ld.lld"};
+    for (const std::string &a : link_args(cc, lib + ".part", "libffxgame.so", objects)) args.push_back(a);
     const std::string link_log = logs + "/link.log";
     const pid_t pid = spawn(lld, args, libdir, work, link_log);
     if (pid < 0) return "cannot start the linker: " + std::string(std::strerror(errno));
@@ -418,22 +442,148 @@ std::string build_game_code(const BuildInputs &in, const std::string &internal, 
     return {};
 }
 
+// The text of a small file of the APK's assets/, without the line end ("" when there is none).
+std::string asset_text(const char *name) {
+    std::string text;
+    if (SDL_RWops *in = SDL_RWFromFile(name, "rb")) {
+        char buf[256];
+        for (std::size_t n; text.size() < 4096 && (n = SDL_RWread(in, buf, 1, sizeof buf)) > 0;) text.append(buf, n);
+        SDL_RWclose(in);
+    }
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) text.pop_back();
+    return text;
+}
+
+// Translates the game's program, read from the player's disc, into C++ in kit/src/gen, with the entry points and switched instructions
+// the APK carries in kit/src/game (android/build_apk.ps1 -Translate): what port.sh's translation does on a PC for generated/ffx, the
+// same translator (recomp::translate_program) giving the same files, less the code windows and vector programs the PC captured while
+// the game ran (the battle code window, the VU1 programs). Those are the game's own code, which the APK does not carry: they run in
+// the interpreters.
+// Returns what went wrong, or nothing.
+std::string translate_from_disc(const std::string &program, const std::vector<std::uint8_t> &elf, const std::string &kit) {
+    const std::string entries = kit + "/src/game/entries.txt", toggles = kit + "/src/game/toggles.txt";
+    if (!exists(entries)) return "the app carries no entry points to translate the game with (" + entries + ")";
+    // The first line names the program the entries are of: the translation of another one (another region or release) would be wrong.
+    std::string want = head_of(entries, 1);
+    while (!want.empty() && (want.back() == '\n' || want.back() == '\r')) want.pop_back();
+    if (elf.empty()) return "the game's program could not be read from the disc";
+    if (want != recomp::program_line(elf))
+        return "This app is made for Final Fantasy X (North America, SLUS-20312), and the program on this disc image is another one (" +
+               program + ", " + std::to_string(elf.size()) + " bytes), so the app cannot make the game's code from it.";
+    build_state::phase = build_state::kTranslating;
+    recomp::ProgramRequest request;
+    request.entries = entries;
+    if (exists(toggles)) request.toggles = toggles;
+    request.out = kit + "/src/gen";
+    request.log = stderr;
+    make_dirs(request.out);
+    const double t0 = seconds();
+    try {
+        recomp::translate_program(elf, request);
+    } catch (const std::exception &error) {
+        return std::string("the translation of the game's program stopped: ") + error.what();
+    }
+    const double t1 = seconds();
+    // One number for all the files (FNV-1a 64 of each name, a zero byte and its bytes, by name), to tell the translation from another:
+    // the same as that of port.sh's files for the program alone (scripts/translation_digest.py).
+    std::vector<std::string> names;
+    if (DIR *d = opendir(request.out.c_str())) {
+        while (dirent *e = readdir(d))
+            if (e->d_name[0] != '.') names.push_back(e->d_name);
+        closedir(d);
+    }
+    std::sort(names.begin(), names.end());
+    std::uint64_t digest = 0xcbf29ce484222325ull;
+    long long bytes = 0;
+    const auto add = [&digest](const char *p, std::size_t n) {
+        for (std::size_t i = 0; i < n; ++i) digest = (digest ^ static_cast<unsigned char>(p[i])) * 0x100000001b3ull;
+    };
+    std::vector<char> buf(1 << 20);
+    for (const std::string &name : names) {
+        add(name.c_str(), name.size() + 1);
+        if (std::FILE *f = std::fopen((request.out + "/" + name).c_str(), "rb")) {
+            for (std::size_t n; (n = std::fread(buf.data(), 1, buf.size(), f)) > 0; bytes += static_cast<long long>(n)) add(buf.data(), n);
+            std::fclose(f);
+        }
+    }
+    std::fprintf(stderr, "[game] translated %s from the disc in %.1f s: %zu files, %.1f MB, digest %016llx\n", program.c_str(), t1 - t0,
+                 names.size(), bytes / 1e6, static_cast<unsigned long long>(digest));
+    return {};
+}
+
+// Unpacks the APK's build files (assets/ffxbuild.tar) into kit; with always false only when kit/kit.id does not name this APK's archive
+// (its length and assets/ffxbuild.id). Returns what went wrong, or nothing.
+std::string unpack_kit(const std::string &kit, bool always) {
+    SDL_RWops *tar = SDL_RWFromFile("ffxbuild.tar", "rb");
+    if (!tar) return "the app's build files (assets/ffxbuild.tar) cannot be read";
+    const std::string id = std::to_string(SDL_RWsize(tar)) + " " + asset_text("ffxbuild.id");
+    if (!always && head_of(kit + "/kit.id", 1) == id + "\n") {
+        SDL_RWclose(tar);
+        return {};
+    }
+    remove_tree(kit);
+    const double t0 = seconds();
+    const std::string error = unpack_build_kit(tar, kit);
+    SDL_RWclose(tar);
+    if (!error.empty()) return error;
+    if (std::FILE *f = std::fopen((kit + "/kit.id").c_str(), "w")) {
+        std::fprintf(f, "%s\n", id.c_str());
+        std::fclose(f);
+    }
+    std::fprintf(stderr, "[game] unpacked the app's build files to %s in %.1f s\n", kit.c_str(), seconds() - t0);
+    return {};
+}
+
+// The live translators (runtime/src/vu_live.cpp: vector programs the game code does not have, ee_live.cpp: code the game copies into a
+// window) compile with the compiler this build carries, as the game-code build does, into libraries in internal storage (Android
+// loads no code from shared storage; PS2_VU_LIVE and PS2_EE_LIVE in env.txt still win). Its files are the ones load_game_code keeps
+// unpacked in <internal>/ffxbuild/cc (from <files>/ffxbuild/cc without the APK's archive). Nothing without the compiler.
+void use_carried_compiler(const std::string &files) {
+    const std::string libdir = native_lib_dir(), clang = libdir + "/libffxcc_clang.so", lld = libdir + "/libffxcc_lld.so";
+    const char *internal_path = SDL_AndroidGetInternalStoragePath();
+    if (libdir.empty() || !internal_path || !exists(clang) || !exists(lld)) return;
+    const std::string internal = internal_path;
+    SDL_RWops *tar = SDL_RWFromFile("ffxbuild.tar", "rb");
+    const std::string cc = tar ? internal + "/ffxbuild/cc" : files + "/ffxbuild/cc";
+    if (tar) SDL_RWclose(tar);
+    ps2::live::HostCompiler c;
+    c.compiler = clang;
+    c.compiler_name = "clang++";
+    c.flags = target_flags(cc);
+    c.linker = lld;
+    c.linker_name = "ld.lld";
+    c.link_args = [cc](const std::vector<std::filesystem::path> &objects, const std::filesystem::path &library) {
+        std::vector<std::string> names;
+        for (const std::filesystem::path &o : objects) names.push_back(o.string());
+        return link_args(cc, library.string(), library.filename().string(), names);
+    };
+    c.environment = {"LD_LIBRARY_PATH=" + libdir, "TMPDIR=" + internal};
+    ps2::live::set_host_compiler(std::move(c));
+    setenv("PS2_VU_LIVE", (internal + "/vu1-live").c_str(), 0);
+    setenv("PS2_EE_LIVE", (internal + "/ee-live").c_str(), 0);
+}
+
 }  // namespace
 
 // A build made with -DPS2_GAME_CODE_EXTERNAL=ON has no game code in libmain.so. It loads libffxgame.so from the app's internal storage
 // instead (Android loads no code from shared storage): the generated code compiled on the device and linked against this libmain.so.
-// The app builds it once, with the compiler a test build carries (build_game_code above; the build page shows how far it is), from the
-// generated code in <files>/ffxbuild/src/gen and the compiler's files and runtime headers in the APK (assets/ffxbuild.tar; without
-// it, from <files>/ffxbuild/cc and src/include), and builds it again only when libmain.so or the generated code changed
-// (libffxgame.stamp next to the library says what it was built from). PS2_BUILD_GAME in env.txt builds it again anyway, from the folder it names when that starts
-// with '/'. With no inputs, <files>/libffxgame.so is copied in (a library built elsewhere). Its two registration functions are the
-// register_generated_code() and register_generated_vu() that a normal build links in (generated table.cpp and vu1_table.cpp).
-bool load_game_code() {
+// The app builds it once, with the compiler a test build carries (build_game_code above; the build page shows how far it is), and
+// builds it again only when what it was built from changed (libffxgame.stamp next to the library says what that was). The game code
+// comes from the generated code in <files>/ffxbuild/src/gen when that was pushed there, else from the game's program on the player's
+// disc, which the app translates itself when the APK carries what that needs (translate_from_disc above; assets/ffxbuild.id names it).
+// The compiler's files and the runtime's headers come from the APK (assets/ffxbuild.tar; without it, from <files>/ffxbuild/cc and
+// src/include). PS2_BUILD_GAME in env.txt builds it again anyway, from the folder it names when that starts with '/'. With none of that,
+// <files>/libffxgame.so is copied in (a library built elsewhere). Its registration functions are the register_generated_code() and
+// register_generated_vu() that a normal build links in (generated table.cpp and vu1_table.cpp; a translation from the disc has no vector
+// programs, and libmain.so's own empty register_generated_vu() stands in).
+// program and elf: the game's program as main() read it from the disc (its name there and its bytes).
+bool load_game_code(const std::string &program, const std::vector<std::uint8_t> &elf) {
     const char *internal = SDL_AndroidGetInternalStoragePath();
     auto fail = [](const std::string &what) {
         const int was = build_state::phase.exchange(build_state::kFailed);
         build_state::end_ms = build_state::now_ms();
-        const bool building = was == build_state::kUnpacking || was == build_state::kCompiling || was == build_state::kLinking;
+        const bool building = was == build_state::kUnpacking || was == build_state::kTranslating || was == build_state::kCompiling ||
+                              was == build_state::kLinking;
         const std::string text = std::string(building ? "The game code could not be built." : "The game code could not be loaded.") + "\n\n" + what;
         std::fprintf(stderr, "[game] %s\n", what.c_str());
         __android_log_print(ANDROID_LOG_ERROR, "ps2run", "%s", text.c_str());
@@ -445,37 +595,51 @@ bool load_game_code() {
     const char *force = std::getenv("PS2_BUILD_GAME");
     const std::string dir = force && force[0] == '/' ? std::string(force) : g_files + "/ffxbuild";
     const std::string inputs = inputs_stamp(dir), main_id = own_build_id();
-    const std::string stamp = "libmain " + main_id + "\ninputs " + inputs + "\n", built = head_of(stamp_path, 2);
+    // Pushed generated code wins; else the APK's kit, when it can translate, makes the game code from the disc.
+    const std::string kit_id = inputs.empty() ? asset_text("ffxbuild.id") : std::string();
+    const bool from_disc = !kit_id.empty();
+    const std::string stamp = "libmain " + main_id + "\n" +
+                              (from_disc ? "kit " + kit_id + "\ndisc " + recomp::program_line(elf) : "inputs " + inputs) + "\n";
+    const std::string built = head_of(stamp_path, 3);
     const bool same_main = !main_id.empty() && built.rfind("libmain " + main_id + "\n", 0) == 0;
-    if (!force && exists(to) && same_main && (inputs.empty() || built == stamp)) {
+    const std::string kit = std::string(internal) + "/ffxbuild";
+    if (!force && exists(to) && same_main && ((inputs.empty() && !from_disc) || built == stamp)) {
         std::fprintf(stderr, "[game] %s is up to date (libmain %s)\n", to.c_str(), main_id.c_str());
-    } else if (!inputs.empty()) {
+        // the live translators compile with the app's compiler files: unpacked again when they are not there, or are another APK's
+        if (SDL_RWops *tar = SDL_RWFromFile("ffxbuild.tar", "rb")) {
+            SDL_RWclose(tar);
+            const std::string error = unpack_kit(kit, false);
+            if (!error.empty()) return fail(error);
+        }
+    } else if (!inputs.empty() || from_disc) {
         unlink(stamp_path.c_str());  // a build that stops half way leaves no stamp behind
         build_state::end_ms = 0;
         build_state::start_ms = build_state::now_ms();
         BuildInputs in {dir + "/cc", dir + "/src/include", dir + "/src/gen", dir + "/logs"};
-        // The compiler's files and the runtime's headers come with the app when it carries them (unpacked for the build, removed
-        // after); else from dir as well (pushed with adb).
-        const std::string kit = std::string(internal) + "/ffxbuild";
+        // The compiler's files and the runtime's headers come with the app when it carries them (unpacked for the build; the
+        // compiler's files stay for the live translators, use_carried_compiler); else from dir as well (pushed with adb).
         if (SDL_RWops *tar = SDL_RWFromFile("ffxbuild.tar", "rb")) {
-            remove_tree(kit);
-            const double t0 = seconds();
-            const std::string error = unpack_build_kit(tar, kit);
             SDL_RWclose(tar);
+            const std::string error = unpack_kit(kit, true);
             if (!error.empty()) return fail(error);
-            std::fprintf(stderr, "[game] unpacked the app's compiler files and runtime headers to %s in %.1f s\n", kit.c_str(), seconds() - t0);
             in.cc = kit + "/cc";
             in.include = kit + "/src/include";
         }
-        const std::string error = build_game_code(in, internal, to);
-        remove_tree(kit);
+        std::string error;
+        if (from_disc) {
+            error = translate_from_disc(program, elf, kit);
+            in.gen = kit + "/src/gen";
+        }
+        if (error.empty()) error = build_game_code(in, internal, to);
+        remove_tree(kit + "/src");  // the headers and the translation: only the build reads them
+        if (from_disc) rmdir(dir.c_str());  // the logs' folder, when the build made it and left it empty
         if (!error.empty()) return fail(error);
         if (std::FILE *f = std::fopen(stamp_path.c_str(), "w")) {
             std::fputs(stamp.c_str(), f);
             std::fclose(f);
         }
     } else if (force) {
-        return fail("PS2_BUILD_GAME is set, but there is no generated code in " + dir + "/src/gen");
+        return fail("PS2_BUILD_GAME is set, but there is no generated code in " + dir + "/src/gen, and the app cannot translate the game itself");
     } else {
         const std::string from = g_files + "/libffxgame.so";
         std::FILE *in = std::fopen(from.c_str(), "rb");
@@ -495,11 +659,12 @@ bool load_game_code() {
     void *lib = dlopen(to.c_str(), RTLD_NOW);
     if (!lib) return fail(std::string("dlopen: ") + dlerror());
     auto code = reinterpret_cast<void (*)()>(dlsym(lib, "_Z23register_generated_codev"));
-    auto vu = reinterpret_cast<void (*)()>(dlsym(lib, "_Z21register_generated_vuv"));
-    if (!code || !vu) return fail("libffxgame.so has no register_generated_code/register_generated_vu");
+    auto vu = reinterpret_cast<void (*)()>(dlsym(lib, "_Z21register_generated_vuv"));  // libmain.so's empty one when the library has none
+    if (!code) return fail("libffxgame.so has no register_generated_code");
     std::fprintf(stderr, "[game] loaded %s\n", to.c_str());
     code();
-    vu();
+    if (vu) vu();
+    else std::fprintf(stderr, "[game] no vector programs in the game code\n");
     build_state::end_ms = build_state::now_ms();
     build_state::phase = build_state::kReady;
     return true;
@@ -543,6 +708,9 @@ extern "C" int SDL_main(int, char **) {
         }
         std::fclose(env);
     }
+#ifdef PS2_GAME_CODE_EXTERNAL
+    use_carried_compiler(files);
+#endif
 
     // PS2_MEMCARD=<file> in env.txt: another memory card than game.ps2 (a test that must leave the player's card alone, such as a replay
     // with the recording's own copy of the card, run_*.inputs.ps2). PS2_REPLAY=<file>: plays a recording back (docs/replay.md) instead of

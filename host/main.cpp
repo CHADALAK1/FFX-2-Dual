@@ -69,7 +69,9 @@ extern char **environ;  // the process's environment, read once for the log head
 void register_generated_code();
 void register_generated_vu();
 #ifdef PS2_GAME_CODE_EXTERNAL
-bool load_game_code();  // host/android_main.cpp: the game code as a library built on the device, in place of the two above
+// host/android_main.cpp: the game code as a library built on the device, in place of the two above; program and elf: the game's
+// program as read from the disc (its name there and its bytes), from which the app can translate the game code
+bool load_game_code(const std::string &program, const std::vector<std::uint8_t> &elf);
 #endif
 
 namespace {
@@ -962,7 +964,7 @@ int main(int argc, char **argv) {
         }
     }
 #ifdef PS2_GAME_CODE_EXTERNAL
-    if (!load_game_code()) return 1;
+    if (!load_game_code(program, disc_elf)) return 1;
 #else
     register_generated_code();
     register_generated_vu();

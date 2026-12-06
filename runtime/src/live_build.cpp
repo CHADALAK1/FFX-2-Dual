@@ -92,11 +92,15 @@ HANDLE compiler_job() {
 }
 #endif
 
+const HostCompiler *g_host = nullptr;  // set_host_compiler: set once, before any compiler runs
+
 // Starts a program with its output (both streams) appended to log. Runs below normal priority, the game comes first, unless the
-// machine is so busy that this left the compiler no time at all (normal_priority) or the caller asks for normal priority.
-bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &out, bool below_normal) {
+// machine is so busy that this left the compiler no time at all (normal_priority) or the caller asks for normal priority. exe: the
+// program, when it is not args[0] (the host's compiler goes by another name than its file's; not on Windows).
+bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &out, bool below_normal, const fs::path &exe = {}) {
     const bool low = below_normal && !toolchain().normal_priority.load();
 #ifdef _WIN32
+    (void)exe;
     std::wstring line;
     for (const std::string &a : args) {
         if (!line.empty()) line += L' ';
@@ -136,8 +140,22 @@ bool spawn(const std::vector<std::string> &args, const fs::path &log, Process &o
     posix_spawn_file_actions_addopen(&actions, 1, log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
     posix_spawn_file_actions_adddup2(&actions, 1, 2);
     posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0);
+    std::vector<char *> envp;
+    if (g_host && !g_host->environment.empty()) {
+        for (const std::string &e : g_host->environment) envp.push_back(const_cast<char *>(e.c_str()));
+        envp.push_back(nullptr);
+    }
+    // No signal blocked in the program that the calling thread blocks (a thread of the runner may block some, a compiler wants them).
+    posix_spawnattr_t attributes;
+    posix_spawnattr_init(&attributes);
+    sigset_t none;
+    sigemptyset(&none);
+    posix_spawnattr_setsigmask(&attributes, &none);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK);
     pid_t pid = -1;
-    const int status = posix_spawn(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+    const std::string program = exe.empty() ? std::string(argv[0]) : ps2::os::utf8(exe);
+    const int status = posix_spawn(&pid, program.c_str(), &actions, &attributes, argv.data(), envp.empty() ? environ : envp.data());
+    posix_spawnattr_destroy(&attributes);
     posix_spawn_file_actions_destroy(&actions);
     if (status != 0) return false;
     if (low) setpriority(PRIO_PROCESS, static_cast<id_t>(pid), 10);
@@ -321,7 +339,12 @@ bool is_file(const fs::path &p) {
     return fs::is_regular_file(p, error);
 }
 
+void set_host_compiler(HostCompiler compiler) {
+    if (!g_host) g_host = new HostCompiler(std::move(compiler));  // never freed: compilers may run while the process ends
+}
+
 fs::path find_compiler() {
+    if (g_host && !g_host->compiler.empty()) return g_host->compiler;
     const auto usable = [](const std::string &name) -> fs::path {
         if (name.empty()) return {};
         fs::path p = ps2::os::path(name);
@@ -451,7 +474,8 @@ bool compile_and_link(const Job &job, Timing &timing) {
         if (job.cancel && job.cancel->load()) ok = false;
         while (ok && next < job.sources.size() && running.size() < ((job.urgent && job.urgent->load()) ? std::max(job.jobs, job.jobs_urgent) : job.jobs) &&
                !(job.hold && job.hold->load() > 0 && !(job.urgent && job.urgent->load()))) {
-            std::vector<std::string> args = {compiler};
+            std::vector<std::string> args = {g_host ? g_host->compiler_name : compiler};
+            if (g_host) args.insert(args.end(), g_host->flags.begin(), g_host->flags.end());
             args.insert(args.end(), job.flags.begin(), job.flags.end());
             args.push_back(include);
             args.push_back("-c");
@@ -461,7 +485,7 @@ bool compile_and_link(const Job &job, Timing &timing) {
             args.push_back("-o");
             args.push_back(ps2::os::utf8(object));
             Process process;
-            if (!spawn(args, log, process, job.below_normal && !(job.urgent && job.urgent->load()))) {
+            if (!spawn(args, log, process, job.below_normal && !(job.urgent && job.urgent->load()), g_host ? job.compiler : fs::path())) {
                 say("cannot start " + compiler);
                 ok = false;
                 break;
@@ -482,7 +506,35 @@ bool compile_and_link(const Job &job, Timing &timing) {
     if (!ok) return false;
 
     t = Clock::now();
-    {
+    if (g_host && g_host->link_args) {
+        // the host's linker, with the line the host makes
+        std::vector<std::string> args = {g_host->linker_name};
+        const std::vector<std::string> rest = g_host->link_args(objects, job.library);
+        args.insert(args.end(), rest.begin(), rest.end());
+        Process process;
+        if (!spawn(args, log, process, job.below_normal && !(job.urgent && job.urgent->load()), g_host->linker)) {
+            say("cannot start " + ps2::os::utf8(g_host->linker));
+            return false;
+        }
+        {
+            std::lock_guard lock(tc.mutex);
+            tc.alive.push_back(process);
+        }
+        const int code = wait_for(process, [&] { watch_priority(t, job); });
+        {
+            std::lock_guard lock(tc.mutex);
+            for (std::size_t i = 0; i < tc.alive.size(); ++i)
+                if (same(tc.alive[i], process)) {
+                    tc.alive.erase(tc.alive.begin() + static_cast<std::ptrdiff_t>(i));
+                    break;
+                }
+        }
+        release(process);
+        if (code != 0) {
+            say("the linker stopped with code " + std::to_string(code) + ":" + log_tail(log, 6));
+            return false;
+        }
+    } else {
         std::vector<std::string> args = {compiler, "-shared"};
         for (const std::string &f : job.flags)
             if (f.rfind("-O", 0) != 0 && f.rfind("-std", 0) != 0) args.push_back(f);

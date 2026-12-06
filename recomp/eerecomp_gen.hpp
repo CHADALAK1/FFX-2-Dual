@@ -11,9 +11,11 @@
 #include "snr2.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <map>
 #include <set>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -124,5 +126,22 @@ struct LiveResult {
 // Translates one captured window image into C++ files in out_dir, as eerecomp does for an image it reads from overlays/ (the same
 // analysis, the same checks, the same code generator), as a module of its own that the runner adds to the ones it has.
 LiveResult generate_live(const LiveRequest &request, const std::filesystem::path &out_dir);
+
+// The translation of a game's program with what the pipeline found for it: the eerecomp tool's normal run (recomp/main.cpp), and the
+// Android app's first start, which translates the program from the player's disc (host/android_main.cpp, translate_from_disc).
+struct ProgramRequest {
+    std::string entries, modules, overlays, probes, toggles;  // files and folders, as the tool's options name them; empty: none
+    std::string out;          // the folder for the C++; empty: analyse only
+    // Writes the program's entry points as this run used them, the ones its modules and code windows call included, in entries.txt's
+    // format and headed by program_line(): the program translated alone from them (no modules, no windows) gets the same unit files
+    // as this run, the app's translation from the disc (android/build_apk.ps1 writes the file the APK carries with it). Empty: none.
+    std::string entries_out;
+    bool stats = false;
+    std::FILE *log = stdout;  // the lines that say what was found
+};
+void translate_program(std::span<const std::uint8_t> elf, const ProgramRequest &request);  // throws std::runtime_error
+
+// "# program <bytes> <FNV-1a 64 of them>": the first line of an entries_out file, which says which executable its entries are of.
+std::string program_line(std::span<const std::uint8_t> elf);
 
 }  // namespace recomp

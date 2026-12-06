@@ -1,4 +1,5 @@
 #include "eerecomp_gen.hpp"
+#include "xff2.hpp"
 
 #include "ps2/os.hpp"
 
@@ -7,7 +8,10 @@
 #include <cstdio>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <fstream>
+#include <iterator>
+#include <sstream>
 #include <stdexcept>
 
 namespace recomp {
@@ -343,6 +347,255 @@ LiveResult generate_live(const LiveRequest &request, const std::filesystem::path
         result.error = error.what();
     }
     return result;
+}
+
+namespace {
+
+std::size_t code_size(const Program &program) {
+    std::size_t code = 0;
+    for (std::uint32_t pc = program.base; pc < program.end; pc += 4) code += program.is_code(pc);
+    return code;
+}
+
+std::uint32_t word_at(const Snr2Module &m, std::uint32_t at) {
+    std::uint32_t value;
+    std::memcpy(&value, m.bytes.data() + at, 4);
+    return value;
+}
+
+std::vector<std::pair<std::uint32_t, std::uint32_t>> checks_for(const Snr2Module &m, const Program &program) {
+    std::vector<std::uint32_t> words;
+    for (std::uint32_t pc = m.code_begin; pc + 4 <= m.code_end; pc += 4)
+        if (program.is_code(pc) && !m.links.count(pc) && word_at(m, pc)) words.push_back(pc);
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> checks{{0, m.magic}};
+    for (std::size_t k = 0; k < 8 && !words.empty(); ++k) {
+        const std::uint32_t pc = words[k * words.size() / 8];
+        if (checks.back().first != pc) checks.emplace_back(pc, word_at(m, pc));
+    }
+    return checks;
+}
+
+std::vector<Snr2Module> read_modules(const std::string &dir) {
+    std::vector<std::filesystem::path> paths;
+    for (const auto &entry : std::filesystem::directory_iterator(ps2::os::path(dir)))
+        if (entry.is_regular_file()) paths.push_back(entry.path());
+    std::sort(paths.begin(), paths.end());
+    std::vector<Snr2Module> modules;
+    std::map<std::string, int> names;
+    for (const auto &path : paths) {
+        std::ifstream file(path, std::ios::binary);
+        std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file), {}};
+        auto module = read_snr2_module(bytes);
+        if (!module) module = read_xff2_module(std::move(bytes), ps2::os::utf8(path.filename()));
+        if (!module) continue;
+        if (std::any_of(modules.begin(), modules.end(), [&](const Snr2Module &m) { return m.bytes == module->bytes; })) continue;
+        if (const int n = names[module->name]++) module->name += "_" + std::to_string(n + 1);
+        modules.push_back(std::move(*module));
+    }
+    return modules;
+}
+
+// A code window the game rewrites at runtime is a segment of the executable
+// with no code in the file (recomp::no_file_code). The pipeline captures what the game unpacks into it
+// as files named <base>_<name>.bin, one content per file, and this reads them
+// all as images of the one window, each a module to translate for that base.
+std::vector<Snr2Module> read_overlays(const std::string &dir) {
+    std::vector<Snr2Module> overlays;
+    for (const auto &path : std::filesystem::directory_iterator(ps2::os::path(dir))) {
+        if (!path.is_regular_file() || path.path().extension() != ".bin") continue;
+        const std::string stem = ps2::os::utf8(path.path().stem());
+        const auto split = stem.find('_');
+        if (split == std::string::npos) continue;
+        const std::string base = stem.substr(0, split);
+        if (base.empty() || base.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) continue;
+        Snr2Module o;
+        std::ifstream file(path.path(), std::ios::binary);
+        o.bytes = std::vector<std::uint8_t>{std::istreambuf_iterator<char>(file), {}};
+        if (o.bytes.size() < 0x400u || o.bytes.size() & 3u) continue;
+        o.size = static_cast<std::uint32_t>(o.bytes.size());
+        o.base = static_cast<std::uint32_t>(std::stoul(base, nullptr, 16));
+        o.code_begin = 0;
+        o.code_end = o.size;
+        o.name = stem;
+        if (std::any_of(overlays.begin(), overlays.end(), [&](const Snr2Module &m) { return m.base == o.base && m.bytes == o.bytes; })) continue;
+        overlays.push_back(std::move(o));
+    }
+    std::sort(overlays.begin(), overlays.end(), [](const Snr2Module &a, const Snr2Module &b) { return a.name < b.name; });
+    return overlays;
+}
+
+// One switched instruction per line: ADDRESS WORD COND_ADDRESS VALUE, all hex; '#' starts a comment.
+std::map<std::uint32_t, Toggle> read_toggles(const std::string &path) {
+    std::ifstream in(ps2::os::path(path));
+    if (!in) throw std::runtime_error("cannot read " + path);
+    std::map<std::uint32_t, Toggle> toggles;
+    for (std::string text; std::getline(in, text);) {
+        text = text.substr(0, text.find('#'));
+        std::istringstream fields(text);
+        std::uint32_t address, word, cond, value;
+        if (!(fields >> std::hex >> address >> word >> cond >> value)) continue;
+        toggles[address] = {word, cond, static_cast<std::uint16_t>(value)};
+    }
+    return toggles;
+}
+
+}  // namespace
+
+std::string program_line(std::span<const std::uint8_t> elf) {
+    std::uint64_t h = 0xcbf29ce484222325ull;
+    for (const std::uint8_t b : elf) h = (h ^ b) * 0x100000001b3ull;
+    char line[64];
+    std::snprintf(line, sizeof line, "# program %zu %016llx", elf.size(), static_cast<unsigned long long>(h));
+    return line;
+}
+
+void translate_program(std::span<const std::uint8_t> elf, const ProgramRequest &request) {
+    std::FILE *const log = request.log;
+    const Image image = Image::load(elf);
+    const Entries entries = request.entries.empty() ? Entries{} : read_entries(request.entries);
+    const Links imports = snr2_imports(image);
+    Program program = analyse(image, entries.main, dynamic_sites(imports));
+    std::map<Op, std::size_t> histogram;
+    for (std::uint32_t pc = program.base; pc < program.end; pc += 4)
+        if (program.is_code(pc)) ++histogram[decode(*image.word(pc), pc).op];
+    const std::size_t code = code_size(program);
+    std::fprintf(log, "code %zu instructions (%zu KiB), functions %zu, entries %zu, rejected seeds %zu\n",
+                 code, code * 4 / 1024, program.functions.size(), program.entries.size(), program.rejected.size());
+    if (request.stats)
+        for (const auto &[op, count] : histogram) std::fprintf(log, "%10zu %s\n", count, name(op));
+
+    std::vector<Translation> translations{{&image, &program, imports.empty() ? nullptr : &imports, "", false, "", 0, {}}};
+    const std::vector<Snr2Module> modules = request.modules.empty() ? std::vector<Snr2Module>{} : read_modules(request.modules);
+    std::deque<Image> images;
+    std::deque<Program> programs;
+    std::size_t module_code = 0;
+    // Module code that calls the boot program at an address the linker
+    // resolved (a jump without a relocation): entry points of the program.
+    std::set<std::uint32_t> called_out;
+    for (const Snr2Module &m : modules) {
+        for (const std::uint32_t t : m.program_entries)
+            if (t >= program.base && t < program.end && !program.entries.count(t)) called_out.insert(t);
+        for (const std::uint32_t site : dynamic_sites(m.links)) {
+            if (site < m.code_begin || site + 4 > m.code_end) continue;
+            const std::uint32_t t = (word_at(m, site) & 0x03FFFFFFu) << 2;
+            if (m.links.at(site).value == kAbsolute && t >= program.base && t < program.end && !program.entries.count(t)) called_out.insert(t);
+        }
+        images.push_back(snr2_image(m));
+        std::vector<std::uint32_t> seeds = m.seeds;
+        if (const auto it = entries.modules.find(m.name); it != entries.modules.end()) seeds.insert(seeds.end(), it->second.begin(), it->second.end());
+        programs.push_back(analyse(images.back(), seeds, dynamic_sites(m.links)));
+        module_code += code_size(programs.back());
+        translations.push_back({&images.back(), &programs.back(), &m.links, "m_" + m.name + "_", true, m.name, m.size, checks_for(m, programs.back())});
+    }
+    if (!modules.empty())
+        std::fprintf(log, "%zu modules, code %zu instructions (%zu KiB), %zu sites in the program linked at run time\n", modules.size(), module_code,
+                     module_code * 4 / 1024, imports.size());
+    const std::vector<Snr2Module> overlays =
+        request.overlays.empty() || !std::filesystem::exists(ps2::os::path(request.overlays)) ? std::vector<Snr2Module>{} : read_overlays(request.overlays);
+    // Data in a window lives and dies with the game, so captures of one
+    // image differ in bytes it wrote since. The code identifies the image:
+    // analyse every capture with the same seeds, group the ones answering
+    // to one code, and translate one image per group, so a re-captured
+    // image is never served by a translation that has not seen its entry
+    // points.
+    std::size_t overlay_code = 0;
+    std::map<std::uint32_t, std::vector<std::uint32_t>> window_seeds;
+    std::map<std::uint32_t, std::set<std::uint32_t>> window_tokens;
+    std::map<std::string, std::string> variant_of;
+    std::map<std::string, std::set<std::uint32_t>> window_offsets;
+    std::map<std::uint32_t, std::vector<std::pair<std::string, std::vector<std::pair<std::uint32_t, std::uint32_t>>>>> code_signatures;
+    std::set<std::string> representatives;
+    for (const Snr2Module &o : overlays) {
+        if (!window_seeds.count(o.base)) window_seeds[o.base] = window_entries(image, program, o.base, o.size);
+        if (const auto it = entries.modules.find(o.name); it != entries.modules.end())
+            for (const std::uint32_t entry : it->second) window_tokens[o.base].insert(entry);
+    }
+    // The text range of an image is all of it, at its real address (as generate_live does): with {0, size} the search for function
+    // starts stopped at the last place the entries reached, and found nothing in an image no entry point reached (FFX's battle
+    // modules at 0x01B00000, which the program calls only through pointers).
+    for (const Snr2Module &o : overlays) {
+        Image candidate = Image::raw(o.base, o.bytes, {o.base, o.base + o.size});
+        std::vector<std::uint32_t> seeds = window_seeds[o.base];
+        for (const std::uint32_t entry : window_tokens[o.base]) seeds.push_back(o.base + entry);
+        const Program signature_program = analyse(candidate, seeds, {});
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> signature;
+        for (std::uint32_t at = 0; at + 4 <= o.size; at += 4)
+            if (signature_program.is_code(o.base + at)) {
+                std::uint32_t word = 0;
+                std::memcpy(&word, o.bytes.data() + at, 4);
+                signature.emplace_back(at, word);
+            }
+        bool found = false;
+        for (const auto &[name, sig] : code_signatures[o.base])
+            if (sig == signature) { found = true; variant_of[o.name] = name; break; }
+        if (!found) {
+            code_signatures[o.base].push_back({o.name, signature});
+            variant_of[o.name] = o.name;
+            representatives.insert(o.name);
+        }
+        if (const auto it = entries.modules.find(o.name); it != entries.modules.end())
+            for (const std::uint32_t entry : it->second) window_offsets[variant_of[o.name]].insert(entry);
+    }
+    for (const Snr2Module &o : overlays) {
+        if (!representatives.count(o.name)) continue;
+        images.push_back(Image::raw(o.base, o.bytes, {o.base, o.base + o.size}));
+        std::vector<std::uint32_t> seeds = window_seeds[o.base];
+        // Entry tokens name module positions, and unlike a relocatable
+        // module this image occupies a real address.
+        for (const std::uint32_t entry : window_offsets[o.name]) seeds.push_back(o.base + entry);
+        programs.push_back(analyse(images.back(), seeds, {}));
+        overlay_code += code_size(programs.back());
+        translations.push_back({&images.back(), &programs.back(), nullptr, "m_" + o.name + "_", false, o.name, o.size,
+                                checks_for_window(o, programs.back()), true, o.base});
+        for (std::uint32_t pc = o.base; pc < o.base + o.size; pc += 4) {
+            if (!programs.back().is_code(pc)) continue;
+            const Insn i = decode(*images.back().word(pc), pc);
+            const Flow f = flow(i.op);
+            const std::uint32_t t = i.jump_target();
+            if ((f == Flow::Jump || f == Flow::Call) && t >= program.base && t < program.end && !program.entries.count(t)) called_out.insert(t);
+        }
+    }
+    // Window code jumps into the program at places the program may reach
+    // only through pointers, if at all: entry points of it all the same.
+    std::vector<std::uint32_t> seeds = entries.main;
+    if (!called_out.empty()) {
+        seeds.insert(seeds.end(), called_out.begin(), called_out.end());
+        program = analyse(image, seeds, dynamic_sites(imports));
+        std::fprintf(log, "%zu entry points of the program called from modules and code windows\n", called_out.size());
+    }
+    if (!overlays.empty()) {
+        std::size_t called_entries = 0;
+        for (const auto &[base, window] : window_seeds) called_entries += window.size();
+        std::fprintf(log, "%zu distinct code window images of %zu captured, code %zu instructions (%zu KiB), %zu entry points called from the program\n",
+                     static_cast<std::size_t>(std::count_if(overlays.begin(), overlays.end(), [&](const Snr2Module &o) { return representatives.count(o.name) != 0; })),
+                     overlays.size(), overlay_code, overlay_code * 4 / 1024, called_entries);
+    }
+
+    if (!request.entries_out.empty()) {
+        std::ofstream out(ps2::os::path(request.entries_out), std::ios::binary | std::ios::trunc);
+        out << program_line(elf) << '\n';
+        char token[32];
+        for (const std::uint32_t entry : seeds) {
+            std::snprintf(token, sizeof token, "%x\n", entry);
+            out << token;
+        }
+        for (const auto &[module, offsets] : entries.modules)
+            for (const std::uint32_t offset : offsets) {
+                std::snprintf(token, sizeof token, ":%x\n", offset);
+                out << module << token;
+            }
+        out.close();
+        if (!out) throw std::runtime_error("cannot write " + request.entries_out);
+    }
+
+    if (!request.out.empty()) {
+        CodegenOptions options;
+        options.output = request.out;
+        if (!request.probes.empty())
+            for (std::uint32_t a : read_entries(request.probes).main) options.probes.insert(a);
+        if (!request.toggles.empty()) options.toggles = read_toggles(request.toggles);
+        generate(translations, options);
+    }
 }
 
 }  // namespace recomp

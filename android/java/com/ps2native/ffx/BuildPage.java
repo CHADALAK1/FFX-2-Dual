@@ -35,8 +35,8 @@ final class BuildPage extends FrameLayout {
         title = text("Building the game for this device", 26, Color.WHITE);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         col.addView(title);
-        TextView body = text("The first time it starts, FFX Dual compiles the game's code for this device. That takes a few minutes and "
-                + "happens only once: after that the game starts straight away. Keep the app open until it does.", 16, DualActivity.TEXT);
+        TextView body = text("The first time it starts, FFX Dual makes the game's code for this device from your disc. That takes a few "
+                + "minutes and happens only once: after that the game starts straight away. Keep the app open until it does.", 16, DualActivity.TEXT);
         body.setPadding(0, dp(10), 0, dp(26));
         col.addView(body);
 
@@ -82,6 +82,12 @@ final class BuildPage extends FrameLayout {
         if (unpacking) {
             bar.set(0);
             status.setText(String.format(Locale.US, "Unpacking the compiler: %d%%", Math.round(part * 100)));
+            time.setText(clock(ms) + " so far");
+            return;
+        }
+        if (s[0] == DualActivity.BUILD_TRANSLATING) {  // a few seconds, with nothing to count
+            bar.set(0);
+            status.setText("Translating the game's program from your disc");
             time.setText(clock(ms) + " so far");
             return;
         }

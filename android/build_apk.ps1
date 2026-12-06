@@ -16,6 +16,12 @@ param(
     # and, in usr/lib/aarch64-linux-android/33, crt*_so.o, libc, libdl and libm). Packed with the runtime's headers into
     # assets/ffxbuild.tar, which the app unpacks before it builds the game code. The generated game code is never in the APK.
     [string]$CompilerFiles = '',
+    # With -CompilerFiles: the app translates the game's program from the player's disc itself (host/android_main.cpp,
+    # translate_from_disc), so it needs nothing but the disc. The archive gets src/game: entries.txt, the program's entry points as the
+    # translator used them for generated\ffx (with those the captured code windows call; the translator writes it, analysing only),
+    # and toggles.txt, the switched instructions. Both are addresses and patch words, no code of the game; build\tools\eerecomp.exe
+    # and games\ffx (the folder port.sh made) must be there. assets/ffxbuild.id names the archive, so a new one is translated again.
+    [switch]$Translate,
     [switch]$Install
 )
 $ErrorActionPreference = 'Stop'
@@ -34,6 +40,7 @@ function Invoke-Tool([string]$exe, [string[]]$arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$([IO.Path]::GetFileName($exe)) failed ($LASTEXITCODE)" }
 }
 
+if ($Translate -and -not $CompilerFiles) { throw '-Translate needs -CompilerFiles' }
 foreach ($f in "$native\libmain.so", "$native\sdl2\libSDL2.so", $jar, "$bt\aapt2.exe") {
     if (-not (Test-Path $f)) { throw "missing: $f" }
 }
@@ -67,7 +74,26 @@ if ($CompilerFiles) {
     New-Item -ItemType Directory -Force "$kit\src", "$out\apk\assets" | Out-Null
     Copy-Item -Recurse $CompilerFiles "$kit\cc"
     Copy-Item -Recurse "$root\runtime\include" "$kit\src\include"
+    if ($Translate) {
+        $ported = "$root\games\ffx"  # (not $game: PowerShell's names ignore case, and $Game is the parameter)
+        $eerecomp = "$root\build\tools\eerecomp.exe"
+        foreach ($f in $eerecomp, "$ported\disc\SLUS_203.12", "$ported\entries.txt") {
+            if (-not (Test-Path $f)) { throw "missing: $f" }
+        }
+        New-Item -ItemType Directory -Force "$kit\src\game" | Out-Null
+        $translation = @("$ported\disc\SLUS_203.12", '--entries', "$ported\entries.txt", '--entries-out', "$kit\src\game\entries.txt")
+        if (Test-Path "$ported\overlays") { $translation += @('--overlays', "$ported\overlays") }
+        if (Test-Path "$ported\toggles.txt") {
+            $translation += @('--toggles', "$ported\toggles.txt")
+            Copy-Item "$ported\toggles.txt" "$kit\src\game\toggles.txt"
+        }
+        Invoke-Tool $eerecomp $translation
+    }
     Invoke-Tool "$env:SystemRoot\System32\tar.exe" @('--format', 'ustar', '-cf', "$out\apk\assets\ffxbuild.tar", '-C', $kit, 'cc', 'src')
+    if ($Translate) {
+        $hash = (Get-FileHash -Algorithm SHA256 "$out\apk\assets\ffxbuild.tar").Hash.ToLowerInvariant()
+        [IO.File]::WriteAllText("$out\apk\assets\ffxbuild.id", "$hash`n")
+    }
 }
 Copy-Item "$out\dex\classes.dex" "$out\apk\classes.dex"
 
