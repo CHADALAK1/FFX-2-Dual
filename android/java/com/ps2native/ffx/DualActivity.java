@@ -66,6 +66,11 @@ public class DualActivity extends SDLActivity {
     static native void nativeSecondCrop(boolean on, float x, float y, float w, float h, float top, float height);
     /** The speed of the last second: frames/s (60 is full speed), pictures/s, CPU %, GPU %, interpreted EE instructions/s and VU1 programs/s. */
     static native void nativeSpeed(float[] out);
+    /** The game-code build (host/android_main.cpp, build_state): phase, files done, files in all, source bytes done, bytes in all, ms. */
+    static native void nativeBuildState(long[] out);
+
+    // nativeBuildState's phases: NEVER in a build with the game code linked in
+    static final int BUILD_NEVER = -1, BUILD_WAITING = 0, BUILD_COMPILING = 1, BUILD_LINKING = 2, BUILD_READY = 3, BUILD_FAILED = 4;
 
     /** One quick press for the game, as a tap of a real controller: held two frames' worth, then a short gap. */
     static void press(int mask) throws InterruptedException {
@@ -114,7 +119,38 @@ public class DualActivity extends SDLActivity {
         super.onCreate(savedInstanceState);  // loads libSDL2.so and libmain.so: the native methods above are there from here on
         nativeReady = true;
         showOnSecondScreen();
+        handler.post(buildWatch);
     }
+
+    // ------------------------------------------------------------------------------------------------ the build page
+
+    private BuildPage buildPage;
+    private final long[] buildState = new long[6];
+
+    /** Shows the build page over the game's screen while the game code is being built, and takes it away once the game starts. */
+    private final Runnable buildWatch = new Runnable() {
+        @Override
+        public void run() {
+            nativeBuildState(buildState);
+            final int phase = (int) buildState[0];
+            if (phase == BUILD_COMPILING || phase == BUILD_LINKING) {
+                if (buildPage == null) {
+                    buildPage = new BuildPage(DualActivity.this);
+                    addContentView(buildPage, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                    getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+                buildPage.update(buildState);
+            } else if (phase == BUILD_FAILED) {
+                if (buildPage != null) buildPage.failed();
+                return;
+            } else if (phase == BUILD_READY || phase == BUILD_NEVER) {
+                if (buildPage != null) ((ViewGroup) buildPage.getParent()).removeView(buildPage);
+                buildPage = null;
+                return;
+            }
+            handler.postDelayed(this, 250);
+        }
+    };
 
     private static int discFd = -1;  // the chosen disc image, open for as long as the process lives
 
@@ -159,6 +195,7 @@ public class DualActivity extends SDLActivity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(tick);
+        handler.removeCallbacks(buildWatch);
         if (bottom != null) bottom.dismiss();
         bottom = null;
         super.onDestroy();

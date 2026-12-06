@@ -15,7 +15,10 @@
 #include <android/log.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <fcntl.h>
+#include <jni.h>
+#include <link.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -24,6 +27,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -52,7 +56,36 @@ void explain_missing_disc(const std::string &files) {
 
 std::string g_files;  // the external files folder, for load_game_code
 
+// What the game-code build is doing, for the app's build page (DualActivity polls nativeBuildState and shows BuildPage while it
+// compiles or links). A normal build has its game code linked in and never builds.
+namespace build_state {
+enum : int { kNever = -1, kWaiting = 0, kCompiling = 1, kLinking = 2, kReady = 3, kFailed = 4 };
+#ifdef PS2_GAME_CODE_EXTERNAL
+std::atomic<int> phase{kWaiting};
+#else
+std::atomic<int> phase{kNever};
+#endif
+std::atomic<int> files_done{0}, files_total{0};
+std::atomic<long long> bytes_done{0}, bytes_total{0};  // compile progress counts the source bytes of the files done
+std::atomic<long long> start_ms{0}, end_ms{0};
+
+long long now_ms() {
+    timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+}  // namespace build_state
+
 }  // namespace
+
+// out: phase (build_state above), files done, files in all, source bytes done, source bytes in all, milliseconds since the build began.
+extern "C" JNIEXPORT void JNICALL Java_com_ps2native_ffx_DualActivity_nativeBuildState(JNIEnv *env, jclass, jlongArray out) {
+    using namespace build_state;
+    const long long start = start_ms.load(), end = end_ms.load();
+    const jlong v[6] = {phase.load(), files_done.load(), files_total.load(), bytes_done.load(), bytes_total.load(),
+                        start == 0 ? 0 : (end != 0 ? end : now_ms()) - start};
+    env->SetLongArrayRegion(out, 0, std::min<jsize>(6, env->GetArrayLength(out)), v);
+}
 
 #ifdef PS2_GAME_CODE_EXTERNAL
 namespace {
@@ -115,6 +148,70 @@ std::string head_of(const std::string &path, int lines) {
     return text;
 }
 
+// This libmain.so's build ID (the NT_GNU_BUILD_ID note the linker writes, new with every change to it), in hex; without one, its
+// size and time. A library built against another libmain.so is built again.
+std::string own_build_id() {
+    struct Find {
+        std::uintptr_t self;
+        std::string id;
+    } find {reinterpret_cast<std::uintptr_t>(&own_build_id), {}};
+    dl_iterate_phdr(
+        [](dl_phdr_info *info, size_t, void *data) -> int {
+            auto *f = static_cast<Find *>(data);
+            bool mine = false;
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+                const ElfW(Phdr) &p = info->dlpi_phdr[i];
+                const std::uintptr_t at = info->dlpi_addr + p.p_vaddr;
+                if (p.p_type == PT_LOAD && f->self >= at && f->self < at + p.p_memsz) mine = true;
+            }
+            if (!mine) return 0;
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+                const ElfW(Phdr) &p = info->dlpi_phdr[i];
+                if (p.p_type != PT_NOTE) continue;
+                const char *at = reinterpret_cast<const char *>(info->dlpi_addr + p.p_vaddr), *end = at + p.p_memsz;
+                while (at + sizeof(ElfW(Nhdr)) <= end) {
+                    const auto *n = reinterpret_cast<const ElfW(Nhdr) *>(at);
+                    const char *name = at + sizeof(ElfW(Nhdr)), *desc = name + ((n->n_namesz + 3) & ~3u);
+                    if (n->n_type == NT_GNU_BUILD_ID && n->n_namesz == 4 && std::memcmp(name, "GNU", 4) == 0) {
+                        static const char hex[] = "0123456789abcdef";
+                        for (unsigned k = 0; k < n->n_descsz; ++k) {
+                            f->id += hex[static_cast<unsigned char>(desc[k]) >> 4];
+                            f->id += hex[static_cast<unsigned char>(desc[k]) & 15];
+                        }
+                        return 1;
+                    }
+                    at = desc + ((n->n_descsz + 3) & ~3u);
+                }
+            }
+            return 1;
+        },
+        &find);
+    if (find.id.empty()) {
+        struct stat st {};
+        if (stat((native_lib_dir() + "/libmain.so").c_str(), &st) == 0)
+            find.id = "file " + std::to_string(st.st_size) + " " + std::to_string(st.st_mtime);
+    }
+    return find.id;
+}
+
+// The generated code a build would compile: how many files, their bytes and the newest change ("" when there is none).
+std::string inputs_stamp(const std::string &dir) {
+    const std::string gen = dir + "/src/gen";
+    long long count = 0, bytes = 0, newest = 0;
+    if (DIR *d = opendir(gen.c_str())) {
+        while (dirent *e = readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            struct stat st {};
+            if (stat((gen + "/" + e->d_name).c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            ++count;
+            bytes += st.st_size;
+            newest = std::max<long long>(newest, st.st_mtime);
+        }
+        closedir(d);
+    }
+    return count == 0 ? std::string() : std::to_string(count) + " files " + std::to_string(bytes) + " bytes " + std::to_string(newest);
+}
+
 // Compiles the generated game code in dir/src/gen (with dir/src/include, the runtime's headers) and links it against this libmain.so
 // into lib, with the compiler this build carries. dir/cc holds what the compiler reads: resource/ (clang's own headers and runtime
 // libraries) and sysroot/ (the NDK's headers and, in usr/lib/aarch64-linux-android/33, crt*_so.o and libc, libdl, libm). The objects
@@ -130,39 +227,60 @@ std::string build_game_code(const std::string &dir, const std::string &internal,
     const std::string work = internal + "/gamebuild", logs = dir + "/logs";  // the logs where adb and the player can read them
     mkdir(work.c_str(), 0700);
     mkdir(logs.c_str(), 0775);
-    std::vector<std::string> units;
+    struct Unit {
+        std::string name;
+        long long bytes;
+    };
+    std::vector<Unit> todo;
+    std::vector<std::string> units;  // by name: the link order
+    long long all_bytes = 0;
     if (DIR *d = opendir(gen.c_str())) {
         while (dirent *e = readdir(d)) {
             const std::string name = e->d_name;
-            if (name.size() > 4 && name.compare(name.size() - 4, 4, ".cpp") == 0) units.push_back(name.substr(0, name.size() - 4));
+            if (name.size() <= 4 || name.compare(name.size() - 4, 4, ".cpp") != 0) continue;
+            struct stat st {};
+            stat((gen + "/" + name).c_str(), &st);
+            todo.push_back({name.substr(0, name.size() - 4), static_cast<long long>(st.st_size)});
+            units.push_back(todo.back().name);
+            all_bytes += st.st_size;
         }
         closedir(d);
     }
     if (units.empty()) return "no generated code in " + gen;
     std::sort(units.begin(), units.end());
+    // the biggest files first (they take longest), so the last ones running at the end are short
+    std::sort(todo.begin(), todo.end(), [](const Unit &a, const Unit &b) { return a.bytes != b.bytes ? a.bytes > b.bytes : a.name < b.name; });
+    build_state::files_total = static_cast<int>(todo.size());
+    build_state::bytes_total = all_bytes;
+    build_state::files_done = 0;
+    build_state::bytes_done = 0;
+    build_state::end_ms = 0;
+    build_state::start_ms = build_state::now_ms();
+    build_state::phase = build_state::kCompiling;
 
     const long cores = sysconf(_SC_NPROCESSORS_ONLN);
     int jobs = std::max(1L, std::min(6L, cores - 2));
     if (const char *j = std::getenv("PS2_BUILD_JOBS"); j && std::atoi(j) > 0) jobs = std::atoi(j);
-    std::fprintf(stderr, "[game] compiling %zu files from %s, %d at a time\n", units.size(), gen.c_str(), jobs);
+    std::fprintf(stderr, "[game] compiling %zu files (%.1f MB) from %s, %d at a time\n", units.size(), all_bytes / 1e6, gen.c_str(), jobs);
     const std::vector<std::string> flags = {
         "--driver-mode=g++", "--target=aarch64-none-linux-android33", "--sysroot=" + sysroot, "-resource-dir", res,
         "-DPS2_GPU", "-I" + gen, "-I" + include, "-DANDROID", "-fdata-sections", "-ffunction-sections", "-funwind-tables",
         "-fstack-protector-strong", "-no-canonical-prefixes", "-D_FORTIFY_SOURCE=2", "-Wformat", "-Werror=format-security",
         "-DNDEBUG", "-std=gnu++20", "-fPIC", "-Wno-unused-label", "-Wno-unused-variable", "-O3", "-g0"};
     const double t0 = seconds();
-    std::map<pid_t, std::string> running;
+    std::map<pid_t, const Unit *> running;
     std::size_t next = 0, done = 0;
     std::string failed;
-    while ((failed.empty() && next < units.size()) || !running.empty()) {
-        if (failed.empty() && next < units.size() && running.size() < static_cast<std::size_t>(jobs)) {
-            const std::string &u = units[next++];
+    while ((failed.empty() && next < todo.size()) || !running.empty()) {
+        if (failed.empty() && next < todo.size() && running.size() < static_cast<std::size_t>(jobs)) {
+            const Unit &unit = todo[next++];
+            const std::string &u = unit.name;
             std::vector<std::string> args = {"clang++"};
             args.insert(args.end(), flags.begin(), flags.end());
             for (const std::string &a : {std::string("-c"), gen + "/" + u + ".cpp", std::string("-o"), work + "/" + u + ".o"}) args.push_back(a);
             const pid_t pid = spawn(clang, args, libdir, work, logs + "/" + u + ".log");
             if (pid < 0) failed = "cannot start the compiler: " + std::string(std::strerror(errno));
-            else running[pid] = u;
+            else running[pid] = &unit;
             continue;
         }
         int status = 0;
@@ -173,16 +291,23 @@ std::string build_game_code(const std::string &dir, const std::string &internal,
         }
         auto it = running.find(pid);
         if (it == running.end()) continue;
-        const std::string u = it->second;
+        const Unit &unit = *it->second;
         running.erase(it);
         if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            if (failed.empty()) failed = u + ".cpp did not compile (" + exit_text(status) + "):\n" + head_of(logs + "/" + u + ".log", 12);
+            if (failed.empty()) {
+                std::string text = head_of(logs + "/" + unit.name + ".log", 12);
+                for (std::size_t at; (at = text.find(gen + "/")) != std::string::npos;) text.erase(at, gen.size() + 1);  // names alone
+                failed = unit.name + ".cpp did not compile (" + exit_text(status) + "):\n" + text;
+            }
             continue;
         }
-        if (++done % 50 == 0) std::fprintf(stderr, "[game] %zu of %zu compiled, %.1f s\n", done, units.size(), seconds() - t0);
+        build_state::bytes_done += unit.bytes;
+        build_state::files_done = static_cast<int>(++done);
+        if (done % 50 == 0) std::fprintf(stderr, "[game] %zu of %zu compiled, %.1f s\n", done, units.size(), seconds() - t0);
     }
     if (!failed.empty()) return failed;
     const double t1 = seconds();
+    build_state::phase = build_state::kLinking;
 
     // The link line the clang driver itself makes for clang++ -shared -nostdlib++ -fuse-ld=lld (clang++ -###), without its -rpath.
     const std::string rt = res + "/lib/linux", builtins = rt + "/libclang_rt.builtins-aarch64-android.a";
@@ -217,27 +342,45 @@ std::string build_game_code(const std::string &dir, const std::string &internal,
 
 // A build made with -DPS2_GAME_CODE_EXTERNAL=ON has no game code in libmain.so. It loads libffxgame.so from the app's internal storage
 // instead (Android loads no code from shared storage): the generated code compiled on the device and linked against this libmain.so.
-// With PS2_BUILD_GAME in env.txt the app compiles it first, with the compiler a test build carries (build_game_code above), from the
-// folder PS2_BUILD_GAME names or else <files>/ffxbuild; without, it copies <files>/libffxgame.so in. Its two registration functions are
-// the register_generated_code() and register_generated_vu() that a normal build links in (generated table.cpp and vu1_table.cpp).
+// The app builds it once, with the compiler a test build carries (build_game_code above; the build page shows how far it is), from the
+// inputs in <files>/ffxbuild, and builds it again only when libmain.so or the generated code changed (libffxgame.stamp next to the
+// library says what it was built from). PS2_BUILD_GAME in env.txt builds it again anyway, from the folder it names when that starts
+// with '/'. With no inputs, <files>/libffxgame.so is copied in (a library built elsewhere). Its two registration functions are the
+// register_generated_code() and register_generated_vu() that a normal build links in (generated table.cpp and vu1_table.cpp).
 bool load_game_code() {
     const char *internal = SDL_AndroidGetInternalStoragePath();
     auto fail = [](const std::string &what) {
-        const std::string text = "The game code could not be loaded.\n\n" + what;
+        const int was = build_state::phase.exchange(build_state::kFailed);
+        build_state::end_ms = build_state::now_ms();
+        const bool building = was == build_state::kCompiling || was == build_state::kLinking;
+        const std::string text = std::string(building ? "The game code could not be built." : "The game code could not be loaded.") + "\n\n" + what;
         std::fprintf(stderr, "[game] %s\n", what.c_str());
         __android_log_print(ANDROID_LOG_ERROR, "ps2run", "%s", text.c_str());
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "FFX Dual", text.c_str(), nullptr);
         return false;
     };
     if (!internal) return fail(std::string("no internal storage folder: ") + SDL_GetError());
-    const std::string to = std::string(internal) + "/libffxgame.so";
-    if (const char *build = std::getenv("PS2_BUILD_GAME")) {
-        const std::string dir = build[0] == '/' ? std::string(build) : g_files + "/ffxbuild";
+    const std::string to = std::string(internal) + "/libffxgame.so", stamp_path = std::string(internal) + "/libffxgame.stamp";
+    const char *force = std::getenv("PS2_BUILD_GAME");
+    const std::string dir = force && force[0] == '/' ? std::string(force) : g_files + "/ffxbuild";
+    const std::string inputs = inputs_stamp(dir), main_id = own_build_id();
+    const std::string stamp = "libmain " + main_id + "\ninputs " + inputs + "\n", built = head_of(stamp_path, 2);
+    const bool same_main = !main_id.empty() && built.rfind("libmain " + main_id + "\n", 0) == 0;
+    if (!force && exists(to) && same_main && (inputs.empty() || built == stamp)) {
+        std::fprintf(stderr, "[game] %s is up to date (libmain %s)\n", to.c_str(), main_id.c_str());
+    } else if (!inputs.empty()) {
+        unlink(stamp_path.c_str());  // a build that stops half way leaves no stamp behind
         if (const std::string error = build_game_code(dir, internal, to); !error.empty()) return fail(error);
+        if (std::FILE *f = std::fopen(stamp_path.c_str(), "w")) {
+            std::fputs(stamp.c_str(), f);
+            std::fclose(f);
+        }
+    } else if (force) {
+        return fail("PS2_BUILD_GAME is set, but there is no generated code in " + dir + "/src/gen");
     } else {
         const std::string from = g_files + "/libffxgame.so";
         std::FILE *in = std::fopen(from.c_str(), "rb");
-        if (!in) return fail("missing " + from);
+        if (!in) return fail("no game code: neither the build inputs in " + dir + " nor " + from);
         std::FILE *out = std::fopen((to + ".part").c_str(), "wb");
         if (!out) {
             std::fclose(in);
@@ -258,6 +401,8 @@ bool load_game_code() {
     std::fprintf(stderr, "[game] loaded %s\n", to.c_str());
     code();
     vu();
+    build_state::end_ms = build_state::now_ms();
+    build_state::phase = build_state::kReady;
     return true;
 }
 #endif
