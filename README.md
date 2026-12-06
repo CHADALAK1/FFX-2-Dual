@@ -79,6 +79,31 @@ The app is built on Windows from your disc image, with the tools of ps2-native-r
 Keep the APK on your own devices: like the generated C++, it is a translation of the game's code and belongs to the game's
 owners.
 
+The APK's version comes from git: the number of commits and the commit, such as `0.1.85-02b5912` (`-modified` when tracked
+files were changed). `-VersionCode` and `-VersionName` set it by hand.
+
+### The disc-only APK
+
+This APK holds no code of the game. On its first start the app translates the game's program from the player's disc and
+compiles it on the device, with a compiler it carries (about 2½ minutes on the AYN Thor). Code that the game loads later, such
+as battle code, is translated while the game runs. To make the list of entry points it carries, the build still needs the
+`games\ffx` folder of step 1. The list is only addresses; the APK also carries the widescreen patch's instruction words
+(`android\games\ffx\toggles.txt`).
+
+1. The compiler, from nine Termux packages and the Android NDK (r30, clang 21):
+   `python android\make_compiler.py --debs <folder for the packages> --out build\compiler --download`.
+   `--download` fetches the packages the folder lacks from packages.termux.dev, checked against their SHA-256. Termux keeps
+   only the newest version of each package, so keep those files.
+2. Configure a second build: the cmake line of `scripts/android_build.sh`, with `-B build/android-ffx-ext`,
+   `-DPS2_SDL2_SOURCE=<SDL2 source folder>` and `-DPS2_GAME_CODE_EXTERNAL=ON`.
+3. Build: `ninja -C build/android-ffx-ext main SDL2`. The translator `build\tools\eerecomp.exe` from step 1 must be there.
+4. Package: `powershell -ExecutionPolicy Bypass -File android\build_apk.ps1 -Game ffx-ext -ExtraLibs build\compiler\libs
+   -CompilerFiles build\compiler\files -Translate` makes `build\ps2native-ffx-ext.apk` (75 MB). It is the same app as the
+   other APK (FFX Dual), so it installs over it.
+
+The compiler and the libraries the app uses come from other projects: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists
+them with their licenses, and every APK carries the license texts in `assets/licenses`.
+
 ## First start
 
 Copy your disc image to the device, for example into Download. The first time FFX Dual starts, it asks for it: press

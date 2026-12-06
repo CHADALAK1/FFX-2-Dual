@@ -10,7 +10,8 @@ param(
     [string]$Jdk = 'F:\Tools\jdk-21',
     [string]$Sdl = 'F:\FFX-Android\third_party\SDL2-2.32.10',
     # A folder of extra native libraries to carry as they are, such as the compiler a test build of the app without game code runs
-    # (libffxcc_clang.so, libffxcc_lld.so and the libraries they need; host/android_main.cpp, build_game_code).
+    # (libffxcc_clang.so, libffxcc_lld.so and the libraries they need; host/android_main.cpp, build_game_code). android\make_compiler.py
+    # makes it (<out>\libs, with their license texts in licenses\), and the folder for -CompilerFiles (<out>\files).
     [string]$ExtraLibs = '',
     # What that compiler reads: a folder with resource/ (clang's own headers and runtime libraries) and sysroot/ (the NDK's headers
     # and, in usr/lib/aarch64-linux-android/33, crt*_so.o, libc, libdl and libm). Packed with the runtime's headers into
@@ -19,9 +20,15 @@ param(
     # With -CompilerFiles: the app translates the game's program from the player's disc itself (host/android_main.cpp,
     # translate_from_disc), so it needs nothing but the disc. The archive gets src/game: entries.txt, the program's entry points as the
     # translator used them for generated\ffx (with those the captured code windows call; the translator writes it, analysing only),
-    # and toggles.txt, the switched instructions. Both are addresses and patch words, no code of the game; build\tools\eerecomp.exe
-    # and games\ffx (the folder port.sh made) must be there. assets/ffxbuild.id names the archive, so a new one is translated again.
+    # and toggles.txt, the switched instructions (android\games\ffx\toggles.txt, the widescreen patch). Both are addresses and patch
+    # words, no code of the game; build\tools\eerecomp.exe and games\ffx (the folder port.sh made: the program, and the captured
+    # windows in overlays\ for the entries they call) must be there. assets/ffxbuild.id names the archive, so a new one is translated again.
     [switch]$Translate,
+    # The app's version. By default from git: the code is the number of commits of HEAD (it grows with every commit, as Android needs
+    # for an update), the name the manifest's versionName, that number and the commit ("0.1.85-02b5912"), with "-modified" when
+    # tracked files differ from it. Without git, the manifest's values.
+    [int]$VersionCode = 0,
+    [string]$VersionName = '',
     [switch]$Install
 )
 $ErrorActionPreference = 'Stop'
@@ -55,11 +62,55 @@ Invoke-Tool "$Jdk\bin\jar.exe" @('--create', '--file', "$out\classes.jar", '-C',
 Invoke-Tool "$bt\d8.bat" @('--release', '--min-api', '33', '--lib', $jar, '--output', "$out\dex", "$out\classes.jar")
 
 Write-Host '== manifest and resources'
+$manifest = Get-Content -Raw "$PSScriptRoot\AndroidManifest.xml"
+# git's output, or nothing when there is no git or no repository (Windows PowerShell turns any line on stderr into an error that
+# stops the script while $ErrorActionPreference is Stop, and git warns there about line endings)
+function Get-Git([string[]]$arguments) {
+    $ErrorActionPreference = 'Continue'
+    try {
+        $lines = & git -C $root @arguments 2>$null
+        if ($LASTEXITCODE -eq 0) { return $lines }
+    } catch {}
+    return $null
+}
+if ($VersionCode -le 0 -or -not $VersionName) {
+    $count = Get-Git @('rev-list', '--count', 'HEAD')
+    $commit = Get-Git @('rev-parse', '--short', 'HEAD')
+    if ($count -and $commit) {
+        $modified = if (Get-Git @('status', '--porcelain', '--untracked-files=no')) { '-modified' } else { '' }
+        $base = [regex]::Match($manifest, 'android:versionName="([^"]*)"').Groups[1].Value
+        if ($VersionCode -le 0) { $VersionCode = [int]$count }
+        if (-not $VersionName) { $VersionName = "$base.$count-$commit$modified" }
+    } else {
+        Write-Warning 'git gave no version: the manifest''s versionCode and versionName stay'
+    }
+}
+$versionArgs = @()
+if ($VersionCode -gt 0) { $versionArgs += @('--version-code', "$VersionCode") }
+if ($VersionName) { $versionArgs += @('--version-name', $VersionName) }
+if ($versionArgs) { $versionArgs += '--replace-version' }
 # android\res: the launcher icon (mipmap-anydpi-v26/ic_launcher.xml, the adaptive icon; mipmap-*/ic_launcher.png, 48 to 192 pixels, for launchers without)
 # and values/styles.xml (SetupActivity's see-through theme; --auto-add-overlay lets the overlay bring resources of its own)
 Invoke-Tool "$bt\aapt2.exe" @('compile', '--dir', "$PSScriptRoot\res", '-o', "$out\res.zip")
-Invoke-Tool "$bt\aapt2.exe" @('link', '-o', "$out\base.apk", '-I', $jar, '--manifest', "$PSScriptRoot\AndroidManifest.xml",
-    '-R', "$out\res.zip", '--auto-add-overlay', '--min-sdk-version', '33', '--target-sdk-version', '33')
+Invoke-Tool "$bt\aapt2.exe" (@('link', '-o', "$out\base.apk", '-I', $jar, '--manifest', "$PSScriptRoot\AndroidManifest.xml",
+    '-R', "$out\res.zip", '--auto-add-overlay', '--min-sdk-version', '33', '--target-sdk-version', '33') + $versionArgs)
+
+Write-Host '== licenses'
+# assets/licenses: this project's license, THIRD_PARTY_NOTICES.md and the texts of what every APK carries (SDL, wgpu-native); with
+# -ExtraLibs also the compiler's (the licenses folder android\make_compiler.py writes next to its libraries) in assets/licenses/compiler.
+$licenses = "$out\apk\assets\licenses"
+New-Item -ItemType Directory -Force $licenses | Out-Null
+Copy-Item "$root\LICENSE" "$licenses\LICENSE.txt"
+Copy-Item "$root\THIRD_PARTY_NOTICES.md" "$licenses\THIRD_PARTY_NOTICES.md"
+Copy-Item "$Sdl\LICENSE.txt" "$licenses\SDL2.txt"
+Copy-Item "$PSScriptRoot\licenses\wgpu-native.txt" "$licenses\wgpu-native.txt"
+if ($ExtraLibs) {
+    if (Test-Path "$ExtraLibs\licenses") {
+        Copy-Item -Recurse "$ExtraLibs\licenses" "$licenses\compiler"
+    } else {
+        Write-Warning "no licenses folder in $ExtraLibs (android\make_compiler.py makes one): the APK carries the compiler without its license texts"
+    }
+}
 
 Write-Host '== native libraries'
 Invoke-Tool $strip @('-o', "$out\apk\lib\arm64-v8a\libmain.so", "$native\libmain.so")
@@ -83,9 +134,12 @@ if ($CompilerFiles) {
         New-Item -ItemType Directory -Force "$kit\src\game" | Out-Null
         $translation = @("$ported\disc\SLUS_203.12", '--entries', "$ported\entries.txt", '--entries-out', "$kit\src\game\entries.txt")
         if (Test-Path "$ported\overlays") { $translation += @('--overlays', "$ported\overlays") }
-        if (Test-Path "$ported\toggles.txt") {
-            $translation += @('--toggles', "$ported\toggles.txt")
-            Copy-Item "$ported\toggles.txt" "$kit\src\game\toggles.txt"
+        # the app's own copy (android\games\ffx, in the repository) first: port.sh writes games\ffx\toggles.txt only when it is given
+        # the widescreen .pnach, and removes it otherwise
+        $toggles = @("$PSScriptRoot\games\ffx\toggles.txt", "$ported\toggles.txt") | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if ($toggles) {
+            $translation += @('--toggles', $toggles)
+            Copy-Item $toggles "$kit\src\game\toggles.txt"
         }
         Invoke-Tool $eerecomp $translation
     }
@@ -117,7 +171,7 @@ if (-not (Test-Path $keystore)) {
 $apkName = if ($Game -eq 'ffx') { 'ffx-dual' } else { "ps2native-$Game" }
 $apk = Join-Path $root "build\$apkName.apk"
 Invoke-Tool "$bt\apksigner.bat" @('sign', '--ks', $keystore, '--ks-pass', 'pass:android', '--out', $apk, "$out\aligned.apk")
-Write-Host ("built {0} ({1:0.0} MB)" -f $apk, ((Get-Item $apk).Length / 1MB))
+Write-Host ("built {0} ({1:0.0} MB), version {2} ({3})" -f $apk, ((Get-Item $apk).Length / 1MB), $VersionName, $VersionCode)
 
 if ($Install) {
     $adb = Join-Path $Sdk 'platform-tools\adb.exe'
