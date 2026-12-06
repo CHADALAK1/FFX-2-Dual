@@ -9,6 +9,9 @@ param(
     [string]$Sdk = 'F:\Android\Sdk',
     [string]$Jdk = 'F:\Tools\jdk-21',
     [string]$Sdl = 'F:\FFX-Android\third_party\SDL2-2.32.10',
+    # A folder of extra native libraries to carry as they are, such as the compiler a test build of the app without game code runs
+    # (libffxcc_clang.so, libffxcc_lld.so and the libraries they need; host/android_main.cpp, build_game_code).
+    [string]$ExtraLibs = '',
     [switch]$Install
 )
 $ErrorActionPreference = 'Stop'
@@ -50,6 +53,9 @@ Invoke-Tool "$bt\aapt2.exe" @('link', '-o', "$out\base.apk", '-I', $jar, '--mani
 Write-Host '== native libraries'
 Invoke-Tool $strip @('-o', "$out\apk\lib\arm64-v8a\libmain.so", "$native\libmain.so")
 Invoke-Tool $strip @('-o', "$out\apk\lib\arm64-v8a\libSDL2.so", "$native\sdl2\libSDL2.so")
+if ($ExtraLibs) {
+    foreach ($lib in Get-ChildItem -File "$ExtraLibs\lib*.so") { Copy-Item $lib.FullName "$out\apk\lib\arm64-v8a\$($lib.Name)" }
+}
 Copy-Item "$out\dex\classes.dex" "$out\apk\classes.dex"
 
 Write-Host '== zip, align, sign'
