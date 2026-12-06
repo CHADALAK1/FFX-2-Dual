@@ -53,71 +53,50 @@ without pausing the game: the top screen keeps playing while you look things up 
 | ![Checklist](docs/screenshots/lower-checklist.jpg) | ![First start](docs/screenshots/setup.jpg) |
 | **Checklist:** the Celestial weapons and more | **First start:** choose your disc image once |
 
-On a phone or tablet with one screen the game plays full screen, without the lower screen's menu.
-
 ## What you need
 
-- An Android 13 or newer device with an ARM64 processor and a Vulkan driver. Two screens are best: it was made and tested on
-  the AYN Thor (1920x1080 on top, 1240x1080 below).
+- An Android 13 or newer device with an ARM64 processor and a Vulkan driver. It was made and tested on the AYN Thor
+  (1920x1080 on top, 1240x1080 below). On a device with one screen the game plays full screen, without the lower screen.
 - Your own copy of Final Fantasy X, **the US version (SLUS-20312)**, as a disc image (`.iso`) made from your disc. PAL and
-  International discs are told apart and refused, as the build is made from the US disc's code.
-- The app: the disc-only APK on the [Releases](https://github.com/CHADALAK1/FFX-Dual/releases) page. It holds no code of
-  the game: on its first start it makes the game's code on the device from your disc (about 2½ minutes on the AYN Thor).
-  Or build the app yourself on a Windows PC (see below).
+  International discs are refused, as the app is made for the US disc's code.
+- The app: `FFX-Dual-<version>-disc-only.apk` from the [Releases](https://github.com/CHADALAK1/FFX-Dual/releases) page.
+  It holds no code of the game: it makes that on the device from your disc. You can also build the app yourself on a
+  Windows PC (see [Build it yourself](#build-it-yourself)).
 
-## Build it
+## Install
 
-The app is built on Windows from your disc image, with the tools of ps2-native-recomp (its
-[*Get started on Windows*](docs/ps2-native-recomp.md#get-started-on-windows) section sets them up).
-
-1. Recompile the game from your disc: `port.sh ffx` makes `generated/ffx`.
-2. Configure the Android build: `bash scripts/android_build.sh ffx` makes `build/android-ffx`. Configure it again with
-   `-DPS2_SDL2_SOURCE=<SDL2 source folder>`.
-3. Build: `ninja -C build/android-ffx main SDL2`.
-4. Package: `powershell -ExecutionPolicy Bypass -File android\build_apk.ps1` makes `build\ffx-dual.apk`.
-5. Install: `adb install build\ffx-dual.apk`. The app is called **FFX Dual** on the device.
-
-Keep this APK (`build\ffx-dual.apk`) on your own devices: like the generated C++, it holds a translation of the game's code,
-which belongs to the game's owners.
-
-The APK's version comes from git: the number of commits and the commit, such as `0.2.87-1a2b3c4` (`-modified` when tracked
-files were changed). `-VersionCode` and `-VersionName` set it by hand.
-
-### The disc-only APK
-
-The [Releases](https://github.com/CHADALAK1/FFX-Dual/releases) page has this APK ready-made, together with the source of GNU
-libiconv, which its compiler uses (LGPL). This APK holds no code of the game. On its first start the app translates the game's
-program from the player's disc and compiles it on the device, with a compiler it carries (about 2½ minutes on the AYN Thor).
-Code that the game loads later, such as battle code, is translated while the game runs. To make the list of entry points it
-carries, the build still needs the `games\ffx` folder of step 1. The list is only addresses; the APK also carries the
-widescreen patch's instruction words (`android\games\ffx\toggles.txt`).
-
-1. The compiler, from nine Termux packages and the Android NDK (r30, clang 21):
-   `python android\make_compiler.py --debs <folder for the packages> --out build\compiler --download`.
-   `--download` fetches the packages the folder lacks from packages.termux.dev, checked against their SHA-256. Termux keeps
-   only the newest version of each package, so keep those files.
-2. Configure a second build: the cmake line of `scripts/android_build.sh`, with `-B build/android-ffx-ext`,
-   `-DPS2_SDL2_SOURCE=<SDL2 source folder>` and `-DPS2_GAME_CODE_EXTERNAL=ON`.
-3. Build: `ninja -C build/android-ffx-ext main SDL2`. The translator `build\tools\eerecomp.exe` from step 1 must be there.
-4. Package: `powershell -ExecutionPolicy Bypass -File android\build_apk.ps1 -Game ffx-ext -ExtraLibs build\compiler\libs
-   -CompilerFiles build\compiler\files -Translate` makes `build\ps2native-ffx-ext.apk` (75 MB). It is the same app as the
-   other APK (FFX Dual), so it installs over it.
-
-The compiler and the libraries the app uses come from other projects: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists
-them with their licenses, and every APK carries the license texts in `assets/licenses`.
+1. Copy your disc image to the device, for example into Download.
+2. Download the APK from the [Releases](https://github.com/CHADALAK1/FFX-Dual/releases) page and open it on the device.
+   The first time, Android asks you to let the browser or file manager you opened it with install apps.
+3. Start FFX Dual, press *Choose your disc image* and pick the file.
 
 ## First start
 
-Copy your disc image to the device, for example into Download. The first time FFX Dual starts, it asks for it: press
-*Choose your disc image* and pick the file. The app checks that it is the US disc, then plays it from where it is, without
-copying it, and remembers it. From then on the app goes straight into the game. Leave the file where it is: if it is moved,
-renamed or deleted, the app asks for it again.
+- The app checks that the image is the US disc, then builds the game's code from it. A page shows how far it is. This
+  takes a little over 2 minutes on the AYN Thor, once. After that the app starts in a few seconds.
+- The app plays the image from where it is, without copying it, and remembers it. Leave the file there: if it is moved,
+  renamed or deleted, the app asks for it again.
+- Some code is made only when the game first needs it, so the first run is a little slower in places:
+  - the title screen, the very first time: about 25 fps for around 10 seconds;
+  - battles, blitzball matches and some cutscenes, when new ones come up: 45 to 57 fps instead of 60 for a few seconds
+    (up to about a minute in a blitzball match). The game keeps going meanwhile.
 
-With a PC and adb the image can also go into the app's own folder, which the app looks in first:
+  The app keeps what it made, so each of these happens once.
+
+With a PC and adb you can put the image in the app's own folder instead, where the app looks first:
 
 ```
 adb push disc.iso /sdcard/Android/data/com.ps2native.ffx/files/disc.iso
 ```
+
+## Updating
+
+Install the new APK over the one you have: your saves stay. The first start after an update builds the game's code
+again, and the slower moments of the first run can come back once.
+
+If you built FFX Dual yourself before, Android won't install the Releases APK over your copy, because your build is
+signed with a key made on your PC. Copy `game.ps2` (your saves) and `keys.ini` (if you changed the controls) out of the app's
+folder, uninstall your copy, install the Releases APK and put the files back.
 
 ## The app's folder
 
@@ -138,6 +117,45 @@ This repo holds no game code or data, and never will: no disc images, extracted 
 saves. The pictures in `docs/screenshots` are screenshots of the app running. The lower screen's portraits and Sphere Grid
 art are copied from the game as it runs on your device, not shipped. Please don't ask for disc images, or for builds that hold
 the game's code, here.
+
+## Build it yourself
+
+The app is built on Windows from your disc image, with the tools of ps2-native-recomp (its
+[*Get started on Windows*](docs/ps2-native-recomp.md#get-started-on-windows) section sets them up).
+
+1. Recompile the game from your disc: `port.sh ffx` makes `generated/ffx`.
+2. Configure the Android build: `bash scripts/android_build.sh ffx` makes `build/android-ffx`. Configure it again with
+   `-DPS2_SDL2_SOURCE=<SDL2 source folder>`.
+3. Build: `ninja -C build/android-ffx main SDL2`.
+4. Package: `powershell -ExecutionPolicy Bypass -File android\build_apk.ps1` makes `build\ffx-dual.apk`.
+5. Install: `adb install build\ffx-dual.apk`. The app is called **FFX Dual** on the device.
+
+Keep this APK on your own devices: like the generated C++, it holds a translation of the game's code, which belongs to the
+game's owners. It is signed with `android\debug.keystore`, which the first build makes.
+
+### The disc-only APK
+
+This is the APK on the Releases page: the app translates the game's program from the player's disc and compiles it on the
+device, with a compiler it carries. The build still needs the `games\ffx` folder of step 1 for the list of entry points the
+APK carries. The list is only addresses; the APK also carries the widescreen patch's instruction words
+(`android\games\ffx\toggles.txt`).
+
+1. The compiler, from nine Termux packages and the Android NDK (r30, clang 21):
+   `python android\make_compiler.py --debs <folder for the packages> --out build\compiler --download`.
+   `--download` fetches the packages the folder lacks from packages.termux.dev, checked against their SHA-256. Termux keeps
+   only the newest version of each package, so keep those files.
+2. Configure a second build: the cmake line of `scripts/android_build.sh`, with `-B build/android-ffx-ext`,
+   `-DPS2_SDL2_SOURCE=<SDL2 source folder>` and `-DPS2_GAME_CODE_EXTERNAL=ON`.
+3. Build: `ninja -C build/android-ffx-ext main SDL2`. The translator `build\tools\eerecomp.exe` from step 1 must be there.
+4. Package: `powershell -ExecutionPolicy Bypass -File android\build_apk.ps1 -Game ffx-ext -ExtraLibs build\compiler\libs
+   -CompilerFiles build\compiler\files -Translate` makes `build\ps2native-ffx-ext.apk` (75 MB). It is the same app as the
+   other APK, so it installs over your own build.
+
+Its compiler uses GNU libiconv (LGPL): if you share the APK, share libiconv's source with it, as the Releases page does.
+
+The compiler and the libraries the app uses come from other projects. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists
+them with their licenses, and every APK carries the license texts in `assets/licenses`. The notices of the Rust crates
+inside wgpu-native are still to come.
 
 ## How it works
 
