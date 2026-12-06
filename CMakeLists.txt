@@ -740,7 +740,16 @@ if(PS2_GENERATED)
             host/window.cpp host/keymap.cpp host/quickmenu.cpp host/stretch.cpp)
         set_source_files_properties(host/main.cpp PROPERTIES COMPILE_DEFINITIONS main=ps2_host_main)
         target_compile_definitions(main PRIVATE PS2_WINDOW)
-        target_link_libraries(main PRIVATE ps2game ps2runtime SDL2::SDL2 log android)
+        # PS2_GAME_CODE_EXTERNAL=ON: libmain.so without the game code; it loads libffxgame.so, the generated code compiled on the
+        # device and linked against this libmain.so (host/android_main.cpp, load_game_code). An experiment towards an app that
+        # carries no game code; off by default.
+        option(PS2_GAME_CODE_EXTERNAL "Android: leave the game code out of libmain.so and load libffxgame.so" OFF)
+        if(PS2_GAME_CODE_EXTERNAL)
+            target_compile_definitions(main PRIVATE PS2_GAME_CODE_EXTERNAL)
+            target_link_libraries(main PRIVATE ps2runtime SDL2::SDL2 log android)
+        else()
+            target_link_libraries(main PRIVATE ps2game ps2runtime SDL2::SDL2 log android)
+        endif()
         return()
     endif()
 
