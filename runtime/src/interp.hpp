@@ -41,4 +41,8 @@ std::uint32_t modules_epoch();
 // Would dispatch() find translated code at pc, and not send it to the interpreter anyway.
 bool code_translated(std::uint32_t pc);
 
+// Does code the build has no translation for run in the interpreter (Android unless PS2_MISS_HALT is set, elsewhere with
+// PS2_MISS_INTERP), rather than stop the game? ee_live.cpp then translates a miss in the background instead of making the game wait.
+bool misses_interpreted();
+
 }  // namespace ps2

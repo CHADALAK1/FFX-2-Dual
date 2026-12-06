@@ -195,6 +195,14 @@ void register_units(const UnitInfo *units, std::uint32_t count) {
     for (const UnitInfo &u : g_units) g_index[(u.base - g_origin) / g_unit_size] = &u;
 }
 
+// How far back instance_for looks for a module header: the size of the biggest relocatable module. Fixed base modules (code windows,
+// loaded code ee_live.cpp translated) are found by their base, never by a header, so they do not count: they made every look at an
+// address nothing serves read back as far as the biggest window (an FFX battle image of 2 MiB: 131 072 reads for each such address;
+// 0.8 s of the game's time for the pointers ee_live looks through after a battle miss, and the interpreter checks jump targets that way).
+void widen_span(const ModuleInfo &m) {
+    if (!m.fixed_base) g_module_span = std::max(g_module_span, m.size);
+}
+
 void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     g_modules.assign(modules, modules + count);
     g_ranks.assign(count, 0);
@@ -204,7 +212,7 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     ++g_epoch;
     g_instances.clear();
     g_module_span = 0;
-    for (std::uint32_t k = 0; k < count; ++k) g_module_span = std::max(g_module_span, modules[k].size);
+    for (std::uint32_t k = 0; k < count; ++k) widen_span(modules[k]);
 }
 
 void add_modules(const ModuleInfo *modules, std::uint32_t count) { add_modules_ranked(modules, count, 0); }
@@ -220,7 +228,7 @@ void add_modules_ranked(const ModuleInfo *modules, std::uint32_t count, int rank
         if (soft && soft[k].words)
             for (std::uint32_t at = 0; at + 2 <= soft[k].count && at + 2 + 2 * soft[k].words[at + 1] <= soft[k].count; at += 2 + 2 * soft[k].words[at + 1])
                 index.groups.emplace(soft[k].words[at], soft[k].words + at);
-        g_module_span = std::max(g_module_span, modules[k].size);
+        widen_span(modules[k]);
     }
     ++g_epoch;
     // A module of a better rank than the ones in use must be looked at first: the instances made so far are made again when they are
@@ -234,7 +242,7 @@ void add_view_module(const ModuleInfo &view, int rank, bool covers) {
     g_ranks.push_back(rank);
     g_kinds.push_back(covers ? kViewCovers : kViewPartial);
     g_soft.emplace_back();
-    g_module_span = std::max(g_module_span, view.size);
+    widen_span(view);
     ++g_epoch;
     if (rank > g_max_rank) g_max_rank = rank;
     if (rank > 0) g_instances.clear();
@@ -337,6 +345,15 @@ std::uint32_t modules_epoch() { return g_epoch; }
 
 bool code_translated(std::uint32_t pc) { return !interp_forced(pc) && has_code(pc); }
 
+bool misses_interpreted() {
+#ifdef __ANDROID__
+    static const bool on = !std::getenv("PS2_MISS_HALT");
+#else
+    static const bool on = std::getenv("PS2_MISS_INTERP") != nullptr;
+#endif
+    return on;
+}
+
 bool same_image(std::uint32_t from, std::uint32_t target) {
     const std::uint32_t end = g_origin + static_cast<std::uint32_t>(g_index.size()) * g_unit_size;
     const bool a = from - g_origin < end - g_origin, b = target - g_origin < end - g_origin;
@@ -392,15 +409,12 @@ void dispatch(Cpu &c, std::uint32_t, std::uint32_t depth) {
         record_miss(pc);
         // No translation and no compiler to make one (Android has none on the device): run the code in the interpreter, which goes
         // back to translated code as soon as there is some, instead of stopping the game. PS2_MISS_HALT stops as before;
-        // PS2_MISS_INTERP turns this on elsewhere. The misses still go to --misses, so a later build can translate them.
-#ifdef __ANDROID__
-        static const bool miss_interp = !std::getenv("PS2_MISS_HALT");
-#else
-        static const bool miss_interp = std::getenv("PS2_MISS_INTERP") != nullptr;
-#endif
-        if (miss_interp) {
+        // PS2_MISS_INTERP turns this on elsewhere. The misses still go to --misses, so a later build can translate them. With a compiler
+        // (ee_live.cpp) the translation is then made in the background while the interpreter runs the code.
+        if (misses_interpreted()) {
             static std::atomic<int> told{0};
-            if (told.fetch_add(1, std::memory_order_relaxed) < 64)
+            // ee_live says what it does with each new miss (and every call into such code comes here until its translation is in)
+            if (!ee::live::active() && told.fetch_add(1, std::memory_order_relaxed) < 64)
                 std::fprintf(stderr, "[ee] no translated code at 0x%08X (ra 0x%08X): interpreting it\n", pc, c.r[31].w[0]);
             [[clang::musttail]] return interpret_from(c, pc, depth);
         }
