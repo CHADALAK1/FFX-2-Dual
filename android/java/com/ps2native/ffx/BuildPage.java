@@ -71,21 +71,32 @@ final class BuildPage extends FrameLayout {
         return String.format(Locale.US, "%d:%02d", s / 60, s % 60);
     }
 
-    /** s: nativeBuildState's phase, files done, files in all, source bytes done, source bytes in all, milliseconds so far. */
+    private long compileFrom = -1;  // the build's milliseconds when compiling began
+
+    /** s: nativeBuildState's phase, files done, files in all, bytes done, bytes in all (of the archive while unpacking, of the source
+     *  files while compiling), milliseconds so far. */
     void update(long[] s) {
-        final boolean linking = s[0] == DualActivity.BUILD_LINKING;
+        final boolean linking = s[0] == DualActivity.BUILD_LINKING, unpacking = s[0] == DualActivity.BUILD_UNPACKING;
         final long done = s[3], all = Math.max(1, s[4]), ms = s[5];
         final float part = linking ? 1f : (float) done / all;
+        if (unpacking) {
+            bar.set(0);
+            status.setText(String.format(Locale.US, "Unpacking the compiler: %d%%", Math.round(part * 100)));
+            time.setText(clock(ms) + " so far");
+            return;
+        }
         bar.set(part);
         if (linking) {
             status.setText("Putting it together");
             time.setText(clock(ms) + " so far");
             return;
         }
+        if (compileFrom < 0) compileFrom = ms;
         status.setText(String.format(Locale.US, "Compiling: %d of %d files, %d%%", s[1], s[2], Math.round(part * 100)));
         String left = "";
-        if (part >= 0.1f && ms >= 15000) {  // the rate of the bytes done so far, once there is enough of it to go by
-            final long rest = (long) (ms * (all - done) / (double) Math.max(1, done)), minutes = Math.round(rest / 60000.0);
+        final long compiling = ms - compileFrom;
+        if (part >= 0.1f && compiling >= 15000) {  // the rate of the bytes done so far, once there is enough of it to go by
+            final long rest = (long) (compiling * (all - done) / (double) Math.max(1, done)), minutes = Math.round(rest / 60000.0);
             left = rest < 45000 ? ", less than a minute to go" : minutes <= 1 ? ", about a minute to go" : ", about " + minutes + " minutes to go";
         }
         time.setText(clock(ms) + " so far" + left);

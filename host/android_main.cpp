@@ -17,6 +17,7 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <jni.h>
 #include <link.h>
 #include <signal.h>
@@ -59,7 +60,7 @@ std::string g_files;  // the external files folder, for load_game_code
 // What the game-code build is doing, for the app's build page (DualActivity polls nativeBuildState and shows BuildPage while it
 // compiles or links). A normal build has its game code linked in and never builds.
 namespace build_state {
-enum : int { kNever = -1, kWaiting = 0, kCompiling = 1, kLinking = 2, kReady = 3, kFailed = 4 };
+enum : int { kNever = -1, kWaiting = 0, kCompiling = 1, kLinking = 2, kReady = 3, kFailed = 4, kUnpacking = 5 };
 #ifdef PS2_GAME_CODE_EXTERNAL
 std::atomic<int> phase{kWaiting};
 #else
@@ -212,19 +213,100 @@ std::string inputs_stamp(const std::string &dir) {
     return count == 0 ? std::string() : std::to_string(count) + " files " + std::to_string(bytes) + " bytes " + std::to_string(newest);
 }
 
-// Compiles the generated game code in dir/src/gen (with dir/src/include, the runtime's headers) and links it against this libmain.so
-// into lib, with the compiler this build carries. dir/cc holds what the compiler reads: resource/ (clang's own headers and runtime
-// libraries) and sysroot/ (the NDK's headers and, in usr/lib/aarch64-linux-android/33, crt*_so.o and libc, libdl, libm). The objects
-// go to <internal>/gamebuild, each run's messages to dir/logs; both are removed once linked. Returns what went wrong, or nothing.
-std::string build_game_code(const std::string &dir, const std::string &internal, const std::string &lib) {
+// Makes a folder and the folders above it.
+void make_dirs(const std::string &path) {
+    for (std::size_t at = 1; (at = path.find('/', at)) != std::string::npos; ++at) mkdir(path.substr(0, at).c_str(), 0700);
+    mkdir(path.c_str(), 0700);
+}
+
+// Deletes a folder with all in it (for the app's own working folders only).
+void remove_tree(const std::string &path) {
+    nftw(path.c_str(), [](const char *p, const struct stat *, int, FTW *) { return remove(p); }, 16, FTW_DEPTH | FTW_PHYS);
+}
+
+bool read_full(SDL_RWops *in, void *to, std::size_t n) {
+    auto *p = static_cast<char *>(to);
+    while (n > 0) {
+        const std::size_t got = SDL_RWread(in, p, 1, n);
+        if (got == 0) return false;
+        p += got;
+        n -= got;
+    }
+    return true;
+}
+
+// Unpacks the APK's assets/ffxbuild.tar (android/build_apk.ps1 -CompilerFiles: cc/, what the compiler reads, and src/include, the
+// runtime's headers) into dir. A plain ustar archive: files and folders, names up to 255 characters, nothing else. Returns what went
+// wrong, or nothing.
+std::string unpack_build_kit(SDL_RWops *in, const std::string &dir) {
+    const Sint64 total = SDL_RWsize(in);
+    build_state::bytes_total = total > 0 ? total : 1;
+    build_state::bytes_done = 0;
+    build_state::phase = build_state::kUnpacking;
+    std::vector<char> buf(1 << 20);
+    char h[512];
+    long long at = 0, files = 0;
+    while (read_full(in, h, sizeof h)) {
+        at += sizeof h;
+        if (h[0] == 0) return files > 0 ? std::string() : "assets/ffxbuild.tar is empty";  // the end: blocks of zeros
+        std::string name(h, strnlen(h, 100));
+        const std::string prefix(h + 345, strnlen(h + 345, 155));
+        if (!prefix.empty()) name = prefix + "/" + name;
+        while (name.rfind("./", 0) == 0) name.erase(0, 2);
+        const long long size = std::strtoll(std::string(h + 124, 12).c_str(), nullptr, 8);
+        const char type = h[156];
+        if (name.empty() || name[0] == '/' || name.find("..") != std::string::npos || size < 0) return "assets/ffxbuild.tar: bad entry " + name;
+        const std::string path = dir + "/" + name;
+        std::FILE *out = nullptr;
+        if (type == '5') {
+            make_dirs(path);
+        } else if (type == '0' || type == 0) {
+            make_dirs(path.substr(0, path.rfind('/')));
+            if (!(out = std::fopen(path.c_str(), "wb"))) return "cannot write " + path;
+            ++files;
+        }
+        // the file's data, padded to whole blocks (skipped for other kinds of entry)
+        for (long long left = (size + 511) / 512 * 512, data = size; left > 0;) {
+            const std::size_t n = static_cast<std::size_t>(std::min<long long>(left, static_cast<long long>(buf.size())));
+            if (!read_full(in, buf.data(), n)) {
+                if (out) std::fclose(out);
+                return "assets/ffxbuild.tar is cut short at " + name;
+            }
+            if (out && data > 0) {
+                const std::size_t keep = static_cast<std::size_t>(std::min<long long>(data, static_cast<long long>(n)));
+                if (std::fwrite(buf.data(), 1, keep, out) != keep) {
+                    std::fclose(out);
+                    return "cannot write " + path;
+                }
+                data -= keep;
+            }
+            left -= n;
+            at += n;
+            build_state::bytes_done = at;
+        }
+        if (out && std::fclose(out) != 0) return "cannot write " + path;
+    }
+    return "assets/ffxbuild.tar has no end";
+}
+
+// Where a build reads from: cc holds what the compiler reads (resource/: clang's own headers and runtime libraries; sysroot/: the NDK's
+// headers and, in usr/lib/aarch64-linux-android/33, crt*_so.o and libc, libdl, libm), include the runtime's headers, gen the generated
+// game code; logs gets each compiler run's messages.
+struct BuildInputs {
+    std::string cc, include, gen, logs;
+};
+
+// Compiles the generated game code and links it against this libmain.so into lib, with the compiler this build carries. The objects go
+// to <internal>/gamebuild; they and the logs are removed once linked. Returns what went wrong, or nothing.
+std::string build_game_code(const BuildInputs &in, const std::string &internal, const std::string &lib) {
     const std::string libdir = native_lib_dir();
     const std::string clang = libdir + "/libffxcc_clang.so", lld = libdir + "/libffxcc_lld.so";
     if (libdir.empty() || !exists(clang) || !exists(lld)) return "this build carries no compiler (libffxcc_clang.so, libffxcc_lld.so)";
-    const std::string cc = dir + "/cc", gen = dir + "/src/gen", include = dir + "/src/include";
+    const std::string &cc = in.cc, &gen = in.gen, &include = in.include, &logs = in.logs;
     const std::string res = cc + "/resource", sysroot = cc + "/sysroot", crt = sysroot + "/usr/lib/aarch64-linux-android/33";
     for (const std::string &need : {gen, include, res, crt + "/crtbegin_so.o"})
         if (!exists(need)) return "missing " + need;
-    const std::string work = internal + "/gamebuild", logs = dir + "/logs";  // the logs where adb and the player can read them
+    const std::string work = internal + "/gamebuild";
     mkdir(work.c_str(), 0700);
     mkdir(logs.c_str(), 0775);
     struct Unit {
@@ -254,8 +336,6 @@ std::string build_game_code(const std::string &dir, const std::string &internal,
     build_state::bytes_total = all_bytes;
     build_state::files_done = 0;
     build_state::bytes_done = 0;
-    build_state::end_ms = 0;
-    build_state::start_ms = build_state::now_ms();
     build_state::phase = build_state::kCompiling;
 
     const long cores = sysconf(_SC_NPROCESSORS_ONLN);
@@ -343,8 +423,9 @@ std::string build_game_code(const std::string &dir, const std::string &internal,
 // A build made with -DPS2_GAME_CODE_EXTERNAL=ON has no game code in libmain.so. It loads libffxgame.so from the app's internal storage
 // instead (Android loads no code from shared storage): the generated code compiled on the device and linked against this libmain.so.
 // The app builds it once, with the compiler a test build carries (build_game_code above; the build page shows how far it is), from the
-// inputs in <files>/ffxbuild, and builds it again only when libmain.so or the generated code changed (libffxgame.stamp next to the
-// library says what it was built from). PS2_BUILD_GAME in env.txt builds it again anyway, from the folder it names when that starts
+// generated code in <files>/ffxbuild/src/gen and the compiler's files and runtime headers in the APK (assets/ffxbuild.tar; without
+// it, from <files>/ffxbuild/cc and src/include), and builds it again only when libmain.so or the generated code changed
+// (libffxgame.stamp next to the library says what it was built from). PS2_BUILD_GAME in env.txt builds it again anyway, from the folder it names when that starts
 // with '/'. With no inputs, <files>/libffxgame.so is copied in (a library built elsewhere). Its two registration functions are the
 // register_generated_code() and register_generated_vu() that a normal build links in (generated table.cpp and vu1_table.cpp).
 bool load_game_code() {
@@ -352,7 +433,7 @@ bool load_game_code() {
     auto fail = [](const std::string &what) {
         const int was = build_state::phase.exchange(build_state::kFailed);
         build_state::end_ms = build_state::now_ms();
-        const bool building = was == build_state::kCompiling || was == build_state::kLinking;
+        const bool building = was == build_state::kUnpacking || was == build_state::kCompiling || was == build_state::kLinking;
         const std::string text = std::string(building ? "The game code could not be built." : "The game code could not be loaded.") + "\n\n" + what;
         std::fprintf(stderr, "[game] %s\n", what.c_str());
         __android_log_print(ANDROID_LOG_ERROR, "ps2run", "%s", text.c_str());
@@ -370,7 +451,25 @@ bool load_game_code() {
         std::fprintf(stderr, "[game] %s is up to date (libmain %s)\n", to.c_str(), main_id.c_str());
     } else if (!inputs.empty()) {
         unlink(stamp_path.c_str());  // a build that stops half way leaves no stamp behind
-        if (const std::string error = build_game_code(dir, internal, to); !error.empty()) return fail(error);
+        build_state::end_ms = 0;
+        build_state::start_ms = build_state::now_ms();
+        BuildInputs in {dir + "/cc", dir + "/src/include", dir + "/src/gen", dir + "/logs"};
+        // The compiler's files and the runtime's headers come with the app when it carries them (unpacked for the build, removed
+        // after); else from dir as well (pushed with adb).
+        const std::string kit = std::string(internal) + "/ffxbuild";
+        if (SDL_RWops *tar = SDL_RWFromFile("ffxbuild.tar", "rb")) {
+            remove_tree(kit);
+            const double t0 = seconds();
+            const std::string error = unpack_build_kit(tar, kit);
+            SDL_RWclose(tar);
+            if (!error.empty()) return fail(error);
+            std::fprintf(stderr, "[game] unpacked the app's compiler files and runtime headers to %s in %.1f s\n", kit.c_str(), seconds() - t0);
+            in.cc = kit + "/cc";
+            in.include = kit + "/src/include";
+        }
+        const std::string error = build_game_code(in, internal, to);
+        remove_tree(kit);
+        if (!error.empty()) return fail(error);
         if (std::FILE *f = std::fopen(stamp_path.c_str(), "w")) {
             std::fputs(stamp.c_str(), f);
             std::fclose(f);

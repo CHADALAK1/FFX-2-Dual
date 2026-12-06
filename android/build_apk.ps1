@@ -12,6 +12,10 @@ param(
     # A folder of extra native libraries to carry as they are, such as the compiler a test build of the app without game code runs
     # (libffxcc_clang.so, libffxcc_lld.so and the libraries they need; host/android_main.cpp, build_game_code).
     [string]$ExtraLibs = '',
+    # What that compiler reads: a folder with resource/ (clang's own headers and runtime libraries) and sysroot/ (the NDK's headers
+    # and, in usr/lib/aarch64-linux-android/33, crt*_so.o, libc, libdl and libm). Packed with the runtime's headers into
+    # assets/ffxbuild.tar, which the app unpacks before it builds the game code. The generated game code is never in the APK.
+    [string]$CompilerFiles = '',
     [switch]$Install
 )
 $ErrorActionPreference = 'Stop'
@@ -55,6 +59,15 @@ Invoke-Tool $strip @('-o', "$out\apk\lib\arm64-v8a\libmain.so", "$native\libmain
 Invoke-Tool $strip @('-o', "$out\apk\lib\arm64-v8a\libSDL2.so", "$native\sdl2\libSDL2.so")
 if ($ExtraLibs) {
     foreach ($lib in Get-ChildItem -File "$ExtraLibs\lib*.so") { Copy-Item $lib.FullName "$out\apk\lib\arm64-v8a\$($lib.Name)" }
+}
+if ($CompilerFiles) {
+    Write-Host '== build inputs: compiler files and runtime headers'
+    # a plain ustar archive (files and folders only): host/android_main.cpp, unpack_build_kit, reads that and nothing more
+    $kit = "$out\kit"
+    New-Item -ItemType Directory -Force "$kit\src", "$out\apk\assets" | Out-Null
+    Copy-Item -Recurse $CompilerFiles "$kit\cc"
+    Copy-Item -Recurse "$root\runtime\include" "$kit\src\include"
+    Invoke-Tool "$env:SystemRoot\System32\tar.exe" @('--format', 'ustar', '-cf', "$out\apk\assets\ffxbuild.tar", '-C', $kit, 'cc', 'src')
 }
 Copy-Item "$out\dex\classes.dex" "$out\apk\classes.dex"
 
