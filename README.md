@@ -61,8 +61,9 @@ On a phone or tablet with one screen the game plays full screen, without the low
   the AYN Thor (1920x1080 on top, 1240x1080 below).
 - Your own copy of Final Fantasy X, **the US version (SLUS-20312)**, as a disc image (`.iso`) made from your disc. PAL and
   International discs are told apart and refused, as the build is made from the US disc's code.
-- A Windows PC to build the app (see below). There are no ready-made downloads: the app holds the game's translated code,
-  so everyone builds it from their own disc.
+- The app: the disc-only APK on the [Releases](https://github.com/CHADALAK1/FFX-Dual/releases) page. It holds no code of
+  the game: on its first start it makes the game's code on the device from your disc (about 2½ minutes on the AYN Thor).
+  Or build the app yourself on a Windows PC (see below).
 
 ## Build it
 
@@ -76,19 +77,20 @@ The app is built on Windows from your disc image, with the tools of ps2-native-r
 4. Package: `powershell -ExecutionPolicy Bypass -File android\build_apk.ps1` makes `build\ffx-dual.apk`.
 5. Install: `adb install build\ffx-dual.apk`. The app is called **FFX Dual** on the device.
 
-Keep the APK on your own devices: like the generated C++, it is a translation of the game's code and belongs to the game's
-owners.
+Keep this APK (`build\ffx-dual.apk`) on your own devices: like the generated C++, it holds a translation of the game's code,
+which belongs to the game's owners.
 
-The APK's version comes from git: the number of commits and the commit, such as `0.1.85-02b5912` (`-modified` when tracked
+The APK's version comes from git: the number of commits and the commit, such as `0.2.87-1a2b3c4` (`-modified` when tracked
 files were changed). `-VersionCode` and `-VersionName` set it by hand.
 
 ### The disc-only APK
 
-This APK holds no code of the game. On its first start the app translates the game's program from the player's disc and
-compiles it on the device, with a compiler it carries (about 2½ minutes on the AYN Thor). Code that the game loads later, such
-as battle code, is translated while the game runs. To make the list of entry points it carries, the build still needs the
-`games\ffx` folder of step 1. The list is only addresses; the APK also carries the widescreen patch's instruction words
-(`android\games\ffx\toggles.txt`).
+The [Releases](https://github.com/CHADALAK1/FFX-Dual/releases) page has this APK ready-made, together with the source of GNU
+libiconv, which its compiler uses (LGPL). This APK holds no code of the game. On its first start the app translates the game's
+program from the player's disc and compiles it on the device, with a compiler it carries (about 2½ minutes on the AYN Thor).
+Code that the game loads later, such as battle code, is translated while the game runs. To make the list of entry points it
+carries, the build still needs the `games\ffx` folder of step 1. The list is only addresses; the APK also carries the
+widescreen patch's instruction words (`android\games\ffx\toggles.txt`).
 
 1. The compiler, from nine Termux packages and the Android NDK (r30, clang 21):
    `python android\make_compiler.py --debs <folder for the packages> --out build\compiler --download`.
@@ -134,7 +136,8 @@ Uninstalling the app or clearing its storage deletes this folder, saves included
 
 This repo holds no game code or data, and never will: no disc images, extracted files, generated C++, built programs or
 saves. The pictures in `docs/screenshots` are screenshots of the app running. The lower screen's portraits and Sphere Grid
-art are copied from the game as it runs on your device, not shipped. Please don't ask for disc images or builds here.
+art are copied from the game as it runs on your device, not shipped. Please don't ask for disc images, or for builds that hold
+the game's code, here.
 
 ## How it works
 
