@@ -1,0 +1,7 @@
+# Widescreen 16:9 from PCSX2's SLUS-20672_48FE0C71.pnach (nemesis2000): each instruction is translated both ways and the
+# patched one runs while the halfword at 0x10000 is 1 (low kernel memory, which FFX-2 leaves at 0). The app sets it (widescreen.txt).
+001B4F74 3C013F19 00010000 1
+001B4F78 3421999A 00010000 1
+0012369C 3C014440 00010000 1
+0018645C 3C01442B 00010000 1
+002142CC 3C013F40 00010000 1

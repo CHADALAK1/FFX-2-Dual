@@ -43,3 +43,6 @@ The texts of `android/licenses` (zstd, libiconv, wgpu-native) are there because 
 `games/ffx/toggles.txt`, which goes into the disc-only APK, holds the widescreen patch: six instruction words from PCSX2's
 `SLUS-20312_BB3D833A.pnach`, made by nemesis2000. `games/ffx/entries.txt` holds addresses of the game's program, no code.
 The app icon is the Final Fantasy X logo, which belongs to Square Enix.
+
+For FFX-2 Dual, `games/ffx2/toggles.txt` holds five instruction words of the widescreen patch in PCSX2's
+`SLUS-20672_48FE0C71.pnach`, also made by nemesis2000.

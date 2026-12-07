@@ -435,6 +435,7 @@ public class DualActivity extends SDLActivity {
         private SurfaceView gameMenu;   // the game's own menu, while it is open
         private FfxMenu live;           // the live menu (FFX), covering it otherwise; null in a game without one (Game)
         private LogoView logo;          // the logo page, over both: title screens, cutscenes and films
+        private DisplayPanel display;   // without a live menu: the display settings, over the logo page
         private Config config;
         private final ExecutorService presses = Executors.newSingleThreadExecutor();  // one tap's button presses after another
         private float downX, downY;
@@ -571,6 +572,10 @@ public class DualActivity extends SDLActivity {
 
             logo = new LogoView(getContext(), new File(getExternalFilesDir(null), "logo.png"));
             root.addView(logo, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            if (live == null) {  // FFX Dual has these on its Config page
+                display = new DisplayPanel(getContext());
+                root.addView(display, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
             nativeRouteMenu(true);  // as keepMenuUp starts (a screen made again after one that kept the title's menu up)
             setContentView(root);
         }
@@ -627,7 +632,10 @@ public class DualActivity extends SDLActivity {
                 showLogo = now - reasonGone < LEAVE_MS;
             }
             logo.setShown(showLogo);
-            if (live == null) return;
+            if (live == null) {
+                display.refresh(showLogo);
+                return;
+            }
             live.setVisibility(menuHere ? View.GONE : logo.covering() ? View.INVISIBLE : View.VISIBLE);
             if (!menuHere) live.refresh();
             else live.whileGameMenuOpen();
