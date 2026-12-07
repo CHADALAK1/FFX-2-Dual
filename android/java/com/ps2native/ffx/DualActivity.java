@@ -38,7 +38,8 @@ import java.util.List;
 
 /**
  * The game on the main screen (SDL) and, on a second screen (the AYN Thor's lower one), a live menu that is always there:
- * the party's HP and MP and other values read from the game's memory, plus touch buttons that press controller buttons.
+ * the party's HP and MP and other values read from the game's memory, plus touch buttons that press controller buttons (FfxMenu;
+ * FFX-2 Dual has a page of its own, Ffx2Menu).
  * While the game's own menu is open it is shown on the second screen instead (host/android_dual.cpp routes the pictures there)
  * and the main screen keeps the last picture of the game. On the title screens, in cutscenes and while a film plays the second
  * screen shows the game's logo over a night sky instead (LogoView; the title's own menus then stay on the main screen).
@@ -434,8 +435,9 @@ public class DualActivity extends SDLActivity {
     final class BottomScreen extends Presentation {
         private SurfaceView gameMenu;   // the game's own menu, while it is open
         private FfxMenu live;           // the live menu (FFX), covering it otherwise; null in a game without one (Game)
+        private Ffx2Menu live2;         // FFX-2's live page in its place
         private LogoView logo;          // the logo page, over both: title screens, cutscenes and films
-        private DisplayPanel display;   // without a live menu: the display settings, over the logo page
+        private DisplayPanel display;   // without FFX's live menu: the display settings, over FFX-2's page and the logo page
         private Config config;
         private final ExecutorService presses = Executors.newSingleThreadExecutor();  // one tap's button presses after another
         private float downX, downY;
@@ -568,6 +570,9 @@ public class DualActivity extends SDLActivity {
                 live = new FfxMenu(getContext(), () -> presses);
                 live.setGameView(gameMenu);
                 root.addView(live, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            } else {
+                live2 = new Ffx2Menu(getContext());
+                root.addView(live2, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
             }
 
             logo = new LogoView(getContext(), new File(getExternalFilesDir(null), "logo.png"));
@@ -590,8 +595,17 @@ public class DualActivity extends SDLActivity {
         private boolean keepMenuUp = false;  // the game's menu kept on the main screen: from the title until its menu has closed
 
         private boolean logoWanted(long now, boolean menuOpen) {
-            // a game without a live menu yet (FFX-2): the logo page, except while the game's menu is on this screen (bottom_screen.txt)
-            if (live == null) return !menuOpen;
+            final long decodes = nativeFilmDecodes();
+            if (filmDecodes >= 0 && decodes != filmDecodes) filmSeen = now;
+            filmDecodes = decodes;
+            final boolean waits = live == null ? Ffx2Menu.playerWaits() : FfxMenu.playerWaits();
+            if (waits) {
+                if (waitsSince < 0) waitsSince = now;
+            } else waitsSince = -1;
+            final boolean cutscene = waitsSince >= 0 && now - waitsSince >= CUTSCENE_MS;
+            // FFX-2: the logo page on the title screens, in films and in cutscenes, unless the game's menu is on this screen
+            // (bottom_screen.txt). A film counts only while the player waits: the first battle plays one behind it.
+            if (live == null) return !menuOpen && (Ffx2Menu.onTitle() || (waits && now - filmSeen < FILM_MS) || cutscene);
             final boolean title = FfxMenu.onTitle();
             // back to normal only once the menu is closed, so the load screen does not jump down as the save loads
             final boolean keep = title || (keepMenuUp && menuOpen);
@@ -599,19 +613,13 @@ public class DualActivity extends SDLActivity {
                 keepMenuUp = keep;
                 nativeRouteMenu(!keep);
             }
-            final long decodes = nativeFilmDecodes();
-            if (filmDecodes >= 0 && decodes != filmDecodes) filmSeen = now;
-            filmDecodes = decodes;
-            if (FfxMenu.playerWaits()) {
-                if (waitsSince < 0) waitsSince = now;
-            } else waitsSince = -1;
             if (keepMenuUp) return true;
             if (menuOpen) return false;
             // the airship's destination menu takes the player's control away too, but it has its own page here
             if (Airship.block() >= 0) return false;
             // so does a blitzball match, which has its page here too
             if (Blitz.block() >= 0) return false;
-            return now - filmSeen < FILM_MS || (waitsSince >= 0 && now - waitsSince >= CUTSCENE_MS);
+            return now - filmSeen < FILM_MS || cutscene;
         }
 
         /** Every 100 ms: the config file (when it changed), which of the layers shows, and the live menu. */
@@ -633,7 +641,9 @@ public class DualActivity extends SDLActivity {
             }
             logo.setShown(showLogo);
             if (live == null) {
-                display.refresh(showLogo);
+                display.refresh(!menuHere);
+                live2.setVisibility(menuHere ? View.GONE : logo.covering() ? View.INVISIBLE : View.VISIBLE);
+                if (live2.getVisibility() == View.VISIBLE) live2.refresh();
                 return;
             }
             live.setVisibility(menuHere ? View.GONE : logo.covering() ? View.INVISIBLE : View.VISIBLE);

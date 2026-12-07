@@ -12,10 +12,10 @@ import android.widget.TextView;
 import java.io.File;
 
 /**
- * The display settings on the lower screen of a game without a live menu yet (FFX-2 Dual, Game.hasLiveMenu), over the logo page: a
- * Display button in the corner opens the Widescreen and Resolution rows that FFX Dual has on its Config page (FfxMenu). They work
- * the same way: Widescreen needs widescreen.txt in the files folder (DualActivity.nativeWidescreen) and is kept in the "display"
- * preferences, Resolution is switched live (the runner keeps it in keys.ini).
+ * The display settings on FFX-2 Dual's lower screen (FFX's live menu has them, Game.hasLiveMenu), over its page (Ffx2Menu) and the
+ * logo page: a Display button in the top corner opens the Widescreen and Resolution rows that FFX Dual has on its Config page
+ * (FfxMenu). They work the same way: Widescreen needs widescreen.txt in the files folder (DualActivity.nativeWidescreen) and is
+ * kept in the "display" preferences, Resolution is switched live (the runner keeps it in keys.ini).
  */
 final class DisplayPanel extends FrameLayout {
     private final TextView button;
@@ -32,8 +32,8 @@ final class DisplayPanel extends FrameLayout {
         button.setPadding(28, 0, 28, 0);
         button.setBackground(FfxMenu.panel(FfxMenu.PANEL_TOP, FfxMenu.PANEL_BOTTOM, FfxMenu.RIM, 12));
         button.setOnClickListener(v -> open(true));
-        LayoutParams blp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 64, Gravity.BOTTOM | Gravity.END);
-        blp.setMargins(0, 0, 24, 24);
+        LayoutParams blp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, 64, Gravity.TOP | Gravity.END);
+        blp.setMargins(0, 24, 24, 0);
         addView(button, blp);
 
         // the open panel: the page dimmed behind it (a tap there closes it), the rows in the middle
@@ -69,8 +69,8 @@ final class DisplayPanel extends FrameLayout {
         addView(backdrop, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
-    /** Every 100 ms with the logo page: shows while the page does (the game's own menu on this screen takes the taps otherwise). The
-     *  first call switches widescreen on when it was on last time, as FfxMenu does. */
+    /** Every 100 ms: shows unless the game's own menu is on this screen (it takes the taps then). The first call switches widescreen
+     *  on when it was on last time, as FfxMenu does. */
     void refresh(boolean pageShown) {
         if (++ticks == 1 && getContext().getSharedPreferences(FfxMenu.DISPLAY_PREFS, 0).getBoolean("widescreen", false)) setWidescreen(true);
         if (!pageShown) open(false);

@@ -5,8 +5,8 @@ import android.content.Context;
 /**
  * Which game this app plays. The same code makes two apps (android/build_apk.ps1 -Game): FFX Dual (com.ps2native.ffx) and
  * FFX-2 Dual (com.ps2native.ffx2). They differ in the app's package name, which tells them apart here, and each has its own files
- * folder, saves and settings. The lower screen's live menu (FfxMenu and its pages) is FFX's: FFX-2 Dual shows the logo page there,
- * with the display settings over it (DisplayPanel), until it has a menu of its own.
+ * folder, saves and settings. The lower screen's live menu (FfxMenu and its pages) is FFX's: FFX-2 Dual has its own page there
+ * (Ffx2Menu), with the display settings over it (DisplayPanel).
  */
 final class Game {
     private Game() {
@@ -38,7 +38,7 @@ final class Game {
         return ffx2 ? "FFX-2 Dual" : "FFX Dual";
     }
 
-    /** Whether the lower screen has a live menu for this game (FfxMenu); without one it shows the logo page. */
+    /** Whether the lower screen has FFX's live menu (FfxMenu); FFX-2 Dual has Ffx2Menu instead. */
     static boolean hasLiveMenu() {
         return !ffx2;
     }
