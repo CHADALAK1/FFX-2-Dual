@@ -35,7 +35,7 @@ final class BuildPage extends FrameLayout {
         title = text("Building the game for this device", 26, Color.WHITE);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         col.addView(title);
-        TextView body = text("The first time it starts, FFX Dual makes the game's code for this device from your disc. That takes a few "
+        TextView body = text("The first time it starts, " + Game.appName() + " makes the game's code for this device from your disc. That takes a few "
                 + "minutes and happens only once: after that the game starts straight away. Keep the app open until it does.", 16, DualActivity.TEXT);
         body.setPadding(0, dp(10), 0, dp(26));
         col.addView(body);

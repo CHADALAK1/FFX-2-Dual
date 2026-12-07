@@ -33,6 +33,11 @@ final class Game {
         return ffx2 ? "Final Fantasy X-2" : "Final Fantasy X";
     }
 
+    /** The app's name on the device, as the manifest's label gives it (android/build_apk.ps1). */
+    static String appName() {
+        return ffx2 ? "FFX-2 Dual" : "FFX Dual";
+    }
+
     /** Whether the lower screen has a live menu for this game (FfxMenu); without one it shows the logo page. */
     static boolean hasLiveMenu() {
         return !ffx2;
