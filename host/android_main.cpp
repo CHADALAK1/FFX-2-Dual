@@ -52,13 +52,29 @@ bool exists(const std::string &path) {
     return stat(path.c_str(), &st) == 0;
 }
 
+// Which app this is: the same code makes FFX Dual (com.ps2native.ffx) and FFX-2 Dual (com.ps2native.ffx2; android/build_apk.ps1
+// -Game, Game.java on the Java side). An app's process is named after its package.
+bool is_ffx2() {
+    static const bool ffx2 = [] {
+        char name[128] = {};
+        if (std::FILE *f = std::fopen("/proc/self/cmdline", "rb")) {
+            std::fread(name, 1, sizeof name - 1, f);
+            std::fclose(f);
+        }
+        return std::strcmp(name, "com.ps2native.ffx2") == 0;
+    }();
+    return ffx2;
+}
+
+const char *app_name() { return is_ffx2() ? "FFX-2 Dual" : "FFX Dual"; }
+
 // A missing or unreadable disc image: say where it goes instead of failing quietly.
 void explain_missing_disc(const std::string &files) {
     const std::string text =
         "No disc image found.\n\nOpen the app from its icon and choose your disc image, or copy it to:\n" + files + "/disc.iso\n\n"
         "From a PC with adb:\nadb push disc.iso " + files + "/disc.iso";
     __android_log_print(ANDROID_LOG_ERROR, "ps2run", "%s", text.c_str());
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "FFX Dual", text.c_str(), nullptr);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, app_name(), text.c_str(), nullptr);
 }
 
 std::string g_files;  // the external files folder, for load_game_code
@@ -468,7 +484,9 @@ std::string translate_from_disc(const std::string &program, const std::vector<st
     while (!want.empty() && (want.back() == '\n' || want.back() == '\r')) want.pop_back();
     if (elf.empty()) return "the game's program could not be read from the disc";
     if (want != recomp::program_line(elf))
-        return "This app is made for Final Fantasy X (North America, SLUS-20312), and the program on this disc image is another one (" +
+        return std::string(is_ffx2() ? "This app is made for Final Fantasy X-2 (North America, SLUS-20672)"
+                                     : "This app is made for Final Fantasy X (North America, SLUS-20312)") +
+               ", and the program on this disc image is another one (" +
                program + ", " + std::to_string(elf.size()) + " bytes), so the app cannot make the game's code from it.";
     build_state::phase = build_state::kTranslating;
     recomp::ProgramRequest request;
@@ -587,7 +605,7 @@ bool load_game_code(const std::string &program, const std::vector<std::uint8_t> 
         const std::string text = std::string(building ? "The game code could not be built." : "The game code could not be loaded.") + "\n\n" + what;
         std::fprintf(stderr, "[game] %s\n", what.c_str());
         __android_log_print(ANDROID_LOG_ERROR, "ps2run", "%s", text.c_str());
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "FFX Dual", text.c_str(), nullptr);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, app_name(), text.c_str(), nullptr);
         return false;
     };
     if (!internal) return fail(std::string("no internal storage folder: ") + SDL_GetError());

@@ -116,6 +116,7 @@ public class DualActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        Game.init(this);
         openChosenDisc();  // before SDL starts the game, which reads PS2_DISC
         super.onCreate(savedInstanceState);  // loads libSDL2.so and libmain.so: the native methods above are there from here on
         nativeReady = true;
@@ -432,7 +433,7 @@ public class DualActivity extends SDLActivity {
 
     final class BottomScreen extends Presentation {
         private SurfaceView gameMenu;   // the game's own menu, while it is open
-        private FfxMenu live;           // the live menu (FFX), covering it otherwise
+        private FfxMenu live;           // the live menu (FFX), covering it otherwise; null in a game without one (Game)
         private LogoView logo;          // the logo page, over both: title screens, cutscenes and films
         private Config config;
         private final ExecutorService presses = Executors.newSingleThreadExecutor();  // one tap's button presses after another
@@ -515,7 +516,7 @@ public class DualActivity extends SDLActivity {
         }
 
         private int visibleMembers() {
-            return live.joinedCount();
+            return live != null ? live.joinedCount() : 3;
         }
         private long configStamp = -1;
 
@@ -562,9 +563,11 @@ public class DualActivity extends SDLActivity {
             gameMenu.setOnTouchListener(this::onGameMenuTouch);
             root.addView(gameMenu, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-            live = new FfxMenu(getContext(), () -> presses);
-            live.setGameView(gameMenu);
-            root.addView(live, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            if (Game.hasLiveMenu()) {
+                live = new FfxMenu(getContext(), () -> presses);
+                live.setGameView(gameMenu);
+                root.addView(live, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            }
 
             logo = new LogoView(getContext(), new File(getExternalFilesDir(null), "logo.png"));
             root.addView(logo, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -582,6 +585,8 @@ public class DualActivity extends SDLActivity {
         private boolean keepMenuUp = false;  // the game's menu kept on the main screen: from the title until its menu has closed
 
         private boolean logoWanted(long now, boolean menuOpen) {
+            // a game without a live menu yet (FFX-2): the logo page, except while the game's menu is on this screen (bottom_screen.txt)
+            if (live == null) return !menuOpen;
             final boolean title = FfxMenu.onTitle();
             // back to normal only once the menu is closed, so the load screen does not jump down as the save loads
             final boolean keep = title || (keepMenuUp && menuOpen);
@@ -622,6 +627,7 @@ public class DualActivity extends SDLActivity {
                 showLogo = now - reasonGone < LEAVE_MS;
             }
             logo.setShown(showLogo);
+            if (live == null) return;
             live.setVisibility(menuHere ? View.GONE : logo.covering() ? View.INVISIBLE : View.VISIBLE);
             if (!menuHere) live.refresh();
             else live.whileGameMenuOpen();

@@ -35,7 +35,7 @@ import java.util.regex.Pattern;
  *
  *  - disc.iso in the app's files folder (copied there with adb) is used first, as host/android_main.cpp looks there.
  *  - Otherwise the image the player chose before: "Choose your disc image" opens Android's file picker, the file is checked (an
- *    ISO 9660 image whose SYSTEM.CNF boots SLUS_203.12, the US version, and not cut short) and used where it is, not copied.
+ *    ISO 9660 image whose SYSTEM.CNF boots the US version's program, Game.program(), and not cut short) and used where it is.
  *    The app keeps Android's read permission for it (takePersistableUriPermission) and its address in its own settings
  *    (SharedPreferences "setup", private to the app; uninstalling or Clear storage removes both), so later starts go straight
  *    to the game. DualActivity opens it and hands the game the open file (chosenDisc, PS2_DISC=fd:n).
@@ -45,7 +45,6 @@ import java.util.regex.Pattern;
 public class SetupActivity extends Activity {
     private static final String TAG = "ps2setup";
     private static final int PICK = 1;
-    static final String SERIAL = "SLUS_203.12";  // the US version: the only one the build's code is of
     private static final int SECTOR = 2048;
     private static final String PREFS = "setup", KEY_URI = "disc", KEY_NAME = "disc_name";
 
@@ -72,6 +71,7 @@ public class SetupActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Game.init(this);
         if (discFile(this).isFile()) {
             startGame();
             return;
@@ -130,10 +130,11 @@ public class SetupActivity extends Activity {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(40), dp(32), dp(40), dp(32));
 
-        TextView title = text("Final Fantasy X needs its disc", 26, Color.WHITE);
+        TextView title = text(Game.title() + " needs its disc", 26, Color.WHITE);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         col.addView(title);
-        TextView body = text("This app plays your own copy of Final Fantasy X, the US version (SLUS-20312), from a disc image (.iso) "
+        TextView body = text("This app plays your own copy of " + Game.title() + ", the US version (" + Game.serial() + "), "
+                + "from a disc image (.iso) "
                 + "made from your disc. Copy the image to this device (for example into Download), then choose it here. The app "
                 + "plays it from where it is and remembers it, so leave it there: if it is moved or deleted, the app asks for it "
                 + "again.", 16, TEXT);
@@ -293,10 +294,10 @@ public class SetupActivity extends Activity {
             p += len;
         }
         if (cnf == null) return "That is a disc image, but not of a PS2 game (it has no SYSTEM.CNF).";
-        if (!cnf.contains(SERIAL)) {
+        if (!cnf.contains(Game.program())) {
             Matcher m = Pattern.compile("S[A-Z]{3}[_-]\\d{3}\\.?\\d{2}").matcher(cnf);
             final String which = m.find() ? m.group().replace('_', '-').replace(".", "") : "another game";
-            return "That is " + which + ". This app plays only the US version of Final Fantasy X, SLUS-20312.";
+            return "That is " + which + ". This app plays only the US version of " + Game.title() + ", " + Game.serial() + ".";
         }
         if (size < discBytes)
             return "That image is cut short: " + gb(size) + " of the disc's " + gb(discBytes) + ". Make the image again.";

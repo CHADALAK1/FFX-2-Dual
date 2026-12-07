@@ -2,6 +2,10 @@
 #
 #   powershell -ExecutionPolicy Bypass -File android\build_apk.ps1 [-Game ffx] [-Install]
 #
+# The same code makes two apps: -Game ffx is FFX Dual (com.ps2native.ffx, build\ffx-dual.apk), -Game ffx2 is FFX-2 Dual
+# (com.ps2native.ffx2, build\ffx2-dual.apk; Game.java tells them apart by the package). A game's build without game code
+# (-Game ffx-ext, -Game ffx2-ext) is the same app, as build\ps2native-<game>.apk.
+#
 # Needs: build\android-<game>\libmain.so and sdl2\libSDL2.so (configure with -DPS2_SDL2_SOURCE=..., ninja main SDL2),
 # the Android SDK (platforms;android-35, build-tools;35.0.0), the NDK (llvm-strip) and a JDK.
 param(
@@ -39,6 +43,15 @@ $ndk = Get-ChildItem (Join-Path $Sdk 'ndk') | Sort-Object Name | Select-Object -
 $strip = Join-Path $ndk.FullName 'toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe'
 $native = Join-Path $root "build\android-$Game"
 $out = Join-Path $root "build\apk-$Game"
+# The app a game makes: its package, its name on the device, the manifest's versionName and the boot program of the US disc
+# (for -Translate). android\games\<game>\res, when there, is laid over android\res (FFX-2 Dual's own launcher icon).
+$gameBase = $Game -replace '-ext$', ''
+$apps = @{
+    'ffx'  = @{ Package = 'com.ps2native.ffx';  Label = 'FFX Dual';   Version = '0.2'; Apk = 'ffx-dual';  Program = 'SLUS_203.12' }
+    'ffx2' = @{ Package = 'com.ps2native.ffx2'; Label = 'FFX-2 Dual'; Version = '0.1'; Apk = 'ffx2-dual'; Program = 'SLUS_206.72' }
+}
+$app = $apps[$gameBase]
+if (-not $app) { throw "-Game $Game`: no app for it (this script knows $(($apps.Keys | Sort-Object) -join ', '))" }
 $env:JAVA_HOME = $Jdk
 $env:Path = "$Jdk\bin;$env:Path"
 
@@ -63,6 +76,11 @@ Invoke-Tool "$bt\d8.bat" @('--release', '--min-api', '33', '--lib', $jar, '--out
 
 Write-Host '== manifest and resources'
 $manifest = Get-Content -Raw "$PSScriptRoot\AndroidManifest.xml"
+# AndroidManifest.xml is FFX Dual's: another app gets its own name and versionName here, and its package from aapt2 link below
+# (--rename-manifest-package; the classes stay in com.ps2native.ffx, which the manifest names in full)
+$manifest = $manifest.Replace('android:label="FFX Dual"', "android:label=`"$($app.Label)`"")
+$manifest = $manifest -replace 'android:versionName="[^"]*"', "android:versionName=`"$($app.Version)`""
+[IO.File]::WriteAllText("$out\AndroidManifest.xml", $manifest)
 # git's output, or nothing when there is no git or no repository (Windows PowerShell turns any line on stderr into an error that
 # stops the script while $ErrorActionPreference is Stop, and git warns there about line endings)
 function Get-Git([string[]]$arguments) {
@@ -92,8 +110,16 @@ if ($versionArgs) { $versionArgs += '--replace-version' }
 # android\res: the launcher icon (mipmap-anydpi-v26/ic_launcher.xml, the adaptive icon; mipmap-*/ic_launcher.png, 48 to 192 pixels, for launchers without)
 # and values/styles.xml (SetupActivity's see-through theme; --auto-add-overlay lets the overlay bring resources of its own)
 Invoke-Tool "$bt\aapt2.exe" @('compile', '--dir', "$PSScriptRoot\res", '-o', "$out\res.zip")
-Invoke-Tool "$bt\aapt2.exe" (@('link', '-o', "$out\base.apk", '-I', $jar, '--manifest', "$PSScriptRoot\AndroidManifest.xml",
-    '-R', "$out\res.zip", '--auto-add-overlay', '--min-sdk-version', '33', '--target-sdk-version', '33') + $versionArgs)
+$resources = @('-R', "$out\res.zip")
+if (Test-Path "$PSScriptRoot\games\$gameBase\res") {
+    # the game's own resources, laid over the shared ones (the last -R wins)
+    Invoke-Tool "$bt\aapt2.exe" @('compile', '--dir', "$PSScriptRoot\games\$gameBase\res", '-o', "$out\res-game.zip")
+    $resources += @('-R', "$out\res-game.zip")
+}
+$packageArgs = @()
+if ($app.Package -ne 'com.ps2native.ffx') { $packageArgs = @('--rename-manifest-package', $app.Package) }
+Invoke-Tool "$bt\aapt2.exe" (@('link', '-o', "$out\base.apk", '-I', $jar, '--manifest', "$out\AndroidManifest.xml") + $resources +
+    @('--auto-add-overlay', '--min-sdk-version', '33', '--target-sdk-version', '33') + $packageArgs + $versionArgs)
 
 Write-Host '== licenses'
 # assets/licenses: this project's license, THIRD_PARTY_NOTICES.md and the texts of what every APK carries (SDL, wgpu-native); with
@@ -126,17 +152,17 @@ if ($CompilerFiles) {
     Copy-Item -Recurse $CompilerFiles "$kit\cc"
     Copy-Item -Recurse "$root\runtime\include" "$kit\src\include"
     if ($Translate) {
-        $ported = "$root\games\ffx"  # (not $game: PowerShell's names ignore case, and $Game is the parameter)
+        $ported = "$root\games\$gameBase"  # (not $game: PowerShell's names ignore case, and $Game is the parameter)
         $eerecomp = "$root\build\tools\eerecomp.exe"
-        foreach ($f in $eerecomp, "$ported\disc\SLUS_203.12", "$ported\entries.txt") {
+        foreach ($f in $eerecomp, "$ported\disc\$($app.Program)", "$ported\entries.txt") {
             if (-not (Test-Path $f)) { throw "missing: $f" }
         }
         New-Item -ItemType Directory -Force "$kit\src\game" | Out-Null
-        $translation = @("$ported\disc\SLUS_203.12", '--entries', "$ported\entries.txt", '--entries-out', "$kit\src\game\entries.txt")
+        $translation = @("$ported\disc\$($app.Program)", '--entries', "$ported\entries.txt", '--entries-out', "$kit\src\game\entries.txt")
         if (Test-Path "$ported\overlays") { $translation += @('--overlays', "$ported\overlays") }
         # the app's own copy (android\games\ffx, in the repository) first: port.sh writes games\ffx\toggles.txt only when it is given
         # the widescreen .pnach, and removes it otherwise
-        $toggles = @("$PSScriptRoot\games\ffx\toggles.txt", "$ported\toggles.txt") | Where-Object { Test-Path $_ } | Select-Object -First 1
+        $toggles = @("$PSScriptRoot\games\$gameBase\toggles.txt", "$ported\toggles.txt") | Where-Object { Test-Path $_ } | Select-Object -First 1
         if ($toggles) {
             $translation += @('--toggles', $toggles)
             Copy-Item $toggles "$kit\src\game\toggles.txt"
@@ -167,8 +193,8 @@ if (-not (Test-Path $keystore)) {
     Invoke-Tool "$Jdk\bin\keytool.exe" @('-genkeypair', '-keystore', $keystore, '-storepass', 'android', '-keypass', 'android',
         '-alias', 'androiddebugkey', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000', '-dname', 'CN=Android Debug,O=Android,C=US')
 }
-# FFX's app is "FFX Dual" (its label in AndroidManifest.xml), so its APK is build\ffx-dual.apk.
-$apkName = if ($Game -eq 'ffx') { 'ffx-dual' } else { "ps2native-$Game" }
+# FFX Dual's APK is build\ffx-dual.apk and FFX-2 Dual's build\ffx2-dual.apk; a build without game code is build\ps2native-<game>.apk
+$apkName = if ($Game -eq $gameBase) { $app.Apk } else { "ps2native-$Game" }
 $apk = Join-Path $root "build\$apkName.apk"
 Invoke-Tool "$bt\apksigner.bat" @('sign', '--ks', $keystore, '--ks-pass', 'pass:android', '--out', $apk, "$out\aligned.apk")
 Write-Host ("built {0} ({1:0.0} MB), version {2} ({3})" -f $apk, ((Get-Item $apk).Length / 1MB), $VersionName, $VersionCode)
