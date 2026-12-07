@@ -726,6 +726,10 @@ extern "C" int SDL_main(int, char **) {
         }
         std::fclose(env);
     }
+    // Final Fantasy X-2's title waits on the chip once a picture (it reads back what it drew): handing the chip the finished batches while
+    // the drawing thread waits on the game takes it from about 40 to about 60 pictures a second on the AYN Thor, the pictures unchanged.
+    // PS2_IDLE_SUBMIT=0 in env.txt turns it off.
+    if (is_ffx2()) setenv("PS2_IDLE_SUBMIT", "8", 0);
 #ifdef PS2_GAME_CODE_EXTERNAL
     use_carried_compiler(files);
 #endif

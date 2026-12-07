@@ -33,6 +33,7 @@ void image_data(const std::uint8_t *data, std::size_t bytes);
 void local_copy(const State &s);
 void load_clut(std::uint64_t tex0, std::uint64_t texclut);
 void flush();
+void idle_submit();  // PS2_IDLE_SUBMIT (gpu.cpp)
 void texflush();
 void wait_idle();
 void download(std::uint8_t *memory, std::uint32_t offset = 0, std::uint32_t bytes = kMemorySize);

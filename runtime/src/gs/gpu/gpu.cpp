@@ -6070,6 +6070,18 @@ void load_clut(std::uint64_t tex0, std::uint64_t texclut) {
 
 void texflush() { ++g_texflushes; }
 
+// PS2_IDLE_SUBMIT=<commands> (off by default; FFX-2 Dual sets 8, host/android_main.cpp): when the drawing thread has caught up with the game and
+// holds at least this many recorded commands, they go to the chip now instead of at the next present or download, so it starts on a picture
+// while the game still draws it (a game that waits on a readback each picture then waits less).
+void idle_submit() {
+    static const std::size_t least = [] { const std::string v = os::env("PS2_IDLE_SUBMIT"); return v.empty() ? std::size_t{0} : static_cast<std::size_t>(std::strtoull(v.c_str(), nullptr, 10)); }();
+    if (!least || g_mode == Mode::off || g_profile_out || g_bench.capturing || g_live) return;
+    // Only the batches already ended go: the open batch stays open (where a batch ends decides what its small reads of its own frame see, the
+    // texture-cache rule in draw(), so cutting it here changed Final Fantasy X-2's burning film), and so do uploads still waiting to go before it.
+    if (g_commands.size() < least || !g_pre.empty()) return;
+    submit(nullptr);
+}
+
 void flush() {
     if (g_mode == Mode::off) return;
     flush_all();

@@ -1553,6 +1553,17 @@ void read_image(std::uint8_t *data, std::uint32_t qwords) {
     if (!depth) {
         std::lock_guard lock(g_cache_mutex);
         const auto it = std::find_if(g_download_cache.begin(), g_download_cache.end(), [&](const CachedDownload &c) { return c.key == key; });
+        if (static const bool trace = std::getenv("PS2_TRACE_DOWNLOADS") != nullptr; trace) {
+            // One line per read the cache could serve: the rectangle's source and place, and whether a copy stood in for it
+            char outcome[48] = "no copy";
+            if (it != g_download_cache.end())
+                std::snprintf(outcome, sizeof outcome, "copy %llu frames old%s", static_cast<unsigned long long>(frames_run() - it->frame),
+                              it->data.size() == bytes ? "" : ", other size");
+            std::fprintf(stderr, "[gs] read sbp %05X sbw %u psm %02X at %u,%u offset %u qwords %u: %s (frame %llu)\n",
+                         static_cast<unsigned>(key.buf & 0x3FFFu), static_cast<unsigned>((key.buf >> 16) & 0x3Fu), spsm,
+                         static_cast<unsigned>(key.pos & 0x7FFu), static_cast<unsigned>((key.pos >> 16) & 0x7FFu), key.offset, qwords, outcome,
+                         static_cast<unsigned long long>(frames_run()));
+        }
         if (it != g_download_cache.end() && it->data.size() == bytes && frames_run() - it->frame <= kCacheFrames) {
             std::memcpy(data, it->data.data(), bytes);
             it->used = ++g_cache_clock;
@@ -2075,6 +2086,9 @@ Rendered render_pending(const std::function<void(const DisplayRegs &)> &on_prese
             return Rendered::presented;
         }
     }
+#ifdef PS2_GPU
+    if (gpu_on()) gpu::idle_submit();  // caught up with the game: PS2_IDLE_SUBMIT hands what is recorded to the chip now
+#endif
     return Rendered::idle;
 }
 
