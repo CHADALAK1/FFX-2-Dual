@@ -49,6 +49,11 @@ final class Ffx2Menu extends FrameLayout {
     // routine as FFX's at 0x13A440): bit 1 while the player has control (off on the title and in cutscenes; it stays on while the
     // main menu is open), bit 31 in a battle.
     static final int FIELD_STATE = 0x4AFD90, FIELD_CONTROL = 1 << 1, FIELD_BATTLE = 1 << 31;
+    // In a battle the records' HP and MP wait for its end: the battle keeps them in an entry of 0x11C bytes per party member from
+    // BATTLE_PARTY, in the party's order (routine 0x2292E0 clears three and fills one per member with routine 0x229130): the
+    // character as a halfword (0xFF for none), then u32 HP and max HP, and at +0x30 MP and max MP, from the game's own getters.
+    static final int BATTLE_PARTY = 0x53E6E8, BATTLE_ENTRY = 0x11C, BATTLE_ENTRIES = 3;
+    static final int B_WHO = 0x00, B_HP = 0x04, B_HP_MAX = 0x08, B_MP = 0x30, B_MP_MAX = 0x34;
     // the text tables, found by their first strings: places (a long and a short name each, after "NONAME"; place p's long name is
     // string 2p - 1) and dresspheres (a name and a description each, from "None", "----"; dressphere d's name is string 2d)
     private static final String[] PLACE_START = {"NONAME", "Besaid - Port"}, DRESS_START = {"None", "----", "Gunner"};
@@ -163,6 +168,9 @@ final class Ffx2Menu extends FrameLayout {
             final int who = DualActivity.peek1(PARTY + s, 1);
             if (who < NAMES.length && !members.contains(who)) members.add(who);
         }
+        // in a battle, HP and MP from its entries (read once for the three)
+        final byte[] battle = (DualActivity.peek1(FIELD_STATE, 4) & FIELD_BATTLE) != 0
+                ? DualActivity.nativePeekBytes(BATTLE_PARTY, BATTLE_ENTRY * BATTLE_ENTRIES) : null;
         for (int i = 0; i < cards.length; ++i) {
             if (i >= members.size()) {
                 cards[i].setVisibility(View.INVISIBLE);
@@ -173,10 +181,31 @@ final class Ffx2Menu extends FrameLayout {
             if (rec.length < RECORD_SIZE) continue;
             final int dress = u16(rec, DRESS) & 0xFFF;
             final String dressName = dresses == null ? null : dresses.get(2 * dress);
+            final int e = battleEntry(battle, who);
+            final int hp, hpMax, mp, mpMax;
+            if (e >= 0) {
+                hp = u32(battle, e + B_HP);
+                hpMax = u32(battle, e + B_HP_MAX);
+                mp = u32(battle, e + B_MP);
+                mpMax = u32(battle, e + B_MP_MAX);
+            } else {
+                hp = u32(rec, HP);
+                hpMax = u32(rec, HP_MAX);
+                mp = u32(rec, MP);
+                mpMax = u32(rec, MP_MAX);
+            }
             cards[i].set(NAMES[who], level(who, u32(rec, EXP) & 0xFFFFFFFFL), dress == 0 ? "" : dressName != null ? dressName : "",
-                    u32(rec, HP), u32(rec, HP_MAX), u32(rec, MP), u32(rec, MP_MAX));
+                    hp, hpMax, mp, mpMax);
             cards[i].setVisibility(View.VISIBLE);
         }
+    }
+
+    /** Where character `who`'s entry starts in the battle's party entries, or -1 (no battle, or she isn't in it). */
+    private static int battleEntry(byte[] battle, int who) {
+        if (battle == null || battle.length < BATTLE_ENTRY * BATTLE_ENTRIES) return -1;
+        for (int k = 0; k < BATTLE_ENTRIES; ++k)
+            if (u16(battle, k * BATTLE_ENTRY + B_WHO) == who && u32(battle, k * BATTLE_ENTRY + B_HP_MAX) > 0) return k * BATTLE_ENTRY;
+        return -1;
     }
 
     /** Story Completion in percent, as the save screen counts it; -1 if the memory can't be read. */
