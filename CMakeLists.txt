@@ -166,6 +166,13 @@ if(NOT EMSCRIPTEN)
     if(WIN32)
         target_link_libraries(ps2eeliveupgradetest PRIVATE synchronization)
     endif()
+    # A miss the interpreter runs meanwhile gets its library while an upgrade is being compiled (the upgrade makes way and is made
+    # again), a made-up program and two code images, needs a C++ compiler on the PATH: ninja ps2eeliveyieldtest
+    add_executable(ps2eeliveyieldtest EXCLUDE_FROM_ALL tests/ee_live_yield.cpp)
+    target_link_libraries(ps2eeliveyieldtest PRIVATE ps2runtime)
+    if(WIN32)
+        target_link_libraries(ps2eeliveyieldtest PRIVATE synchronization)
+    endif()
     # A list of start-up routines outside what the build's analysis reached comes in with one stop of the live translator, a made-up
     # program, needs a C++ compiler on the PATH: ninja ps2eelivelisttest
     add_executable(ps2eelivelisttest EXCLUDE_FROM_ALL tests/ee_live_list.cpp)

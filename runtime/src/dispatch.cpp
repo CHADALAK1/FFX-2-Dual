@@ -60,14 +60,29 @@ std::uint32_t g_epoch = 0;   // modules_epoch(): counts the modules added while 
 std::uint32_t g_module_span = 0;
 std::vector<Instance> g_instances;
 
+// The check word that last differed from memory, by module: a module that is not in place is found so again with one read while that word
+// stays as it is. Libraries of loaded code from earlier runs (FFX-2's battle program: a few thousand check words, nearly all of them the
+// same in the next boot) were looked through word by word for every call into code nothing serves yet, and for each of the thousands of
+// pointers ee_live looks at after a miss there (76 to 313 ms of the game's time on an AYN Thor, more with each library the cache kept).
+std::unordered_map<const ModuleInfo *, std::uint32_t> g_last_differs;
+
 bool loaded_at(const ModuleInfo &m, std::uint32_t base) {
     if (m.fixed_base) {
         if (base != m.fixed_base) return false;
     } else if (ld32(base + (ld32(base) == kXffMagic ? 0x14u : 0x2Cu)) != m.size) {
         return false;
     }
+    if (!m.check_count) return true;
+    const auto last = g_last_differs.find(&m);
+    if (last != g_last_differs.end()) {
+        const std::uint32_t k = last->second;
+        if (k < m.check_count && ld32(base + m.checks[2 * k]) != m.checks[2 * k + 1]) return false;
+    }
     for (std::uint32_t k = 0; k < m.check_count; ++k)
-        if (ld32(base + m.checks[2 * k]) != m.checks[2 * k + 1]) return false;
+        if (ld32(base + m.checks[2 * k]) != m.checks[2 * k + 1]) {
+            g_last_differs[&m] = k;
+            return false;
+        }
     return true;
 }
 
@@ -211,6 +226,7 @@ void register_modules(const ModuleInfo *modules, std::uint32_t count) {
     g_max_rank = 0;
     ++g_epoch;
     g_instances.clear();
+    g_last_differs.clear();   // keyed by the addresses of the modules just replaced
     g_module_span = 0;
     for (std::uint32_t k = 0; k < count; ++k) widen_span(modules[k]);
 }
@@ -285,24 +301,28 @@ bool window_covered(std::uint32_t base, std::uint32_t size) {
 
 std::string module_report(std::uint32_t pc) {
     std::size_t covering = 0, changed = 0;
-    std::string example;
+    std::string list;
     for (std::size_t i = 0; i < g_modules.size(); ++i) {
         const ModuleInfo &m = g_modules[i];
         if (g_kinds[i] != kModule || !m.fixed_base || pc - m.fixed_base >= m.size) continue;   // views are said by ee_live.cpp itself
         ++covering;
         std::uint32_t bad = 0, first = 0;
         for (std::uint32_t k = 0; k < m.check_count; ++k)
-            if (ld32(m.fixed_base + m.checks[2 * k]) != m.checks[2 * k + 1] && !bad++) first = m.checks[2 * k];
+            if (ld32(m.fixed_base + m.checks[2 * k]) != m.checks[2 * k + 1] && !bad++) first = k;
         if (!bad) continue;
-        if (!changed++) {
+        // Each one (at most 24): whether a few words of data or a different program is in the way. The first word that differs, as
+        // translated and as memory holds it now.
+        if (changed++ < 24) {
             char text[160];
-            std::snprintf(text, sizeof text, "; first of them: %s, %u of %u checks differ, the first at 0x%08X", m.name, bad, m.check_count, m.fixed_base + first);
-            example = text;
+            const std::uint32_t at = m.fixed_base + m.checks[2 * first];
+            std::snprintf(text, sizeof text, "%s %s %u of %u differ, the first at 0x%08X (%08X, now %08X)", changed == 1 ? ":" : ";", m.name, bad, m.check_count, at,
+                          m.checks[2 * first + 1], ld32(at));
+            list += text;
         }
     }
     char text[96];
     std::snprintf(text, sizeof text, "%zu modules cover it, %zu of them are not in place", covering, changed);
-    return text + example;
+    return text + list;
 }
 
 bool has_code(std::uint32_t pc) {

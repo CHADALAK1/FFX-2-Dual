@@ -21,15 +21,26 @@ public:
         if (!valid_target(address)) return;
         if (function) p_.functions.insert(address);
         p_.entries.insert(address);
-        if (!p_.is_code(address)) queue_.push_back(address);
+        if (!p_.is_code(address)) queue_.push_back({address, false});
+    }
+
+    // Code that only a guess reached (a candidate entry, Program::weak): walked like any other, but every entry its walk finds is a guess
+    // too. A data word that decodes as a call or a system call (9 is `jalr zero`, 12 is `syscall`) made the word after it an entry, and
+    // a word that decodes as `jal` made its target a function: both were taken for certain, and a live library of loaded code checks the
+    // first words of every certain entry to decide whether it is in place (recomp::entry_head_checks). FFX-2's battle image had about 260
+    // such words in its data (matrices, from 0x01C4xxxx), different in every boot, so no battle translation ever served a later boot.
+    void guess(std::uint32_t address) {
+        if (valid_target(address) && !p_.is_code(address)) queue_.push_back({address, true});
     }
 
     void drain() {
         while (!queue_.empty()) {
-            const std::uint32_t start = queue_.front();
+            const auto [start, guessed] = queue_.front();
             queue_.pop_front();
+            guessed_ = guessed;
             walk(start);
         }
+        guessed_ = false;
     }
 
     bool tentative(std::uint32_t start) {
@@ -76,7 +87,7 @@ private:
             mark(pc);
             const Flow f = flow(insn.op);
             if (f == Flow::Stop) return;
-            if (insn.op == Op::Syscall) p_.entries.insert(pc + 4);
+            if (insn.op == Op::Syscall) entry(pc + 4);
             if (f == Flow::None) { pc += 4; continue; }
             if (valid_target(pc + 4) && decode(*image_.word(pc + 4), pc + 4).op != Op::Invalid) mark(pc + 4);
             switch (f) {
@@ -93,12 +104,17 @@ private:
             case Flow::Call:
                 if (!p_.dynamic.count(pc)) {
                     if (served(insn.branch_target_of())) leave(insn.branch_target_of());
-                    else strong(insn.branch_target_of(), true);
+                    else if (guessed_) {
+                        entry(insn.branch_target_of());
+                        guess(insn.branch_target_of());
+                    } else {
+                        strong(insn.branch_target_of(), true);
+                    }
                 }
-                p_.entries.insert(pc + 8);
+                entry(pc + 8);
                 break;
             case Flow::CallRegister:
-                p_.entries.insert(pc + 8);
+                entry(pc + 8);
                 break;
             case Flow::JumpRegister:
                 return;
@@ -114,13 +130,18 @@ private:
     // A call or jump to code that something else serves: not walked from here. It is still an entry, in case another path of this image
     // walks that code anyway (a fall-through, a branch): the generated code calls an address of its own code through its entry.
     void leave(std::uint32_t target) {
-        if (valid_target(target)) p_.entries.insert(target);
+        if (valid_target(target)) entry(target);
     }
 
     void local(std::uint32_t target, std::uint32_t from) {
         if (!valid_target(target)) return;
-        if (target <= from) p_.entries.insert(target);
-        if (!p_.is_code(target)) queue_.push_back(target);
+        if (target <= from) entry(target);
+        if (!p_.is_code(target)) queue_.push_back({target, guessed_});
+    }
+
+    // An entry the walk found: a guess when the walk is of guessed code (and nothing certain had it already).
+    void entry(std::uint32_t address) {
+        if (p_.entries.insert(address).second && guessed_) p_.weak.insert(address);
     }
 
     void mark(std::uint32_t pc) { p_.code[(pc - p_.base) >> 2] = 1; }
@@ -128,7 +149,8 @@ private:
     const Image &image_;
     Program &p_;
     const std::set<std::uint32_t> &served_;
-    std::deque<std::uint32_t> queue_;
+    std::deque<std::pair<std::uint32_t, bool>> queue_;   // {where a walk starts, whether only a guess reached it}
+    bool guessed_ = false;                               // the walk under way is of guessed code
 };
 
 std::vector<std::uint32_t> address_constants(const Image &image, const Program &p) {
@@ -288,7 +310,7 @@ Program analyse(const Image &image, const std::vector<std::uint32_t> &extra_entr
             if (p.is_code(target) || explorer.tentative(target)) {
                 p.entries.insert(target);
                 p.weak.insert(target);
-                if (!p.is_code(target)) explorer.strong(target, false);
+                explorer.guess(target);
                 ++added;
             } else {
                 p.rejected.insert(target);

@@ -78,6 +78,7 @@ struct BgJob {
     std::atomic<int> state{kQueued};
     std::atomic<bool> urgent{false};      // the game waits for it: the compilers go to normal priority
     std::atomic<bool> cancel{false};      // the window changed under it: end the build, nobody wants the result
+    std::atomic<bool> yielded{false};     // an upgrade that made way for a build the game may need (enqueue): it goes back into the queue
     bool quick = false;                   // built with little optimisation (State::quick_flags): the game may be about to wait for it
     bool upgrade = false;                 // the window has a quick library already: this one is the same code with the normal flags
     bool sparse = false;                  // a loaded program (not a window): checked by the first words of its functions
@@ -139,6 +140,7 @@ struct State {
     bool two_step = false;                // quick_flags differ from flags: such a library is followed by one made with flags, in the background
     std::set<std::string> fast;           // window images whose whole library is a quick one, still to be made again (marker files)
     std::atomic<int> priority_work{0};    // stops and background builds the game may wait for: the builds that only improve code hold back meanwhile
+    BgJob *running_upgrade = nullptr;     // the upgrade the worker is making now (guarded by mutex): a build the game may need ends it (enqueue)
     std::size_t jobs = 4;                 // compiler processes at a time for a background build
     std::size_t jobs_now = 4;             // for a build the game waits for: every processor thread there is
     bool keep_work = false;
@@ -1274,6 +1276,7 @@ void worker_main() {
             job = g->queue.front();
             g->queue.pop_front();
             job->state = kRunning;
+            g->running_upgrade = job->upgrade ? job.get() : nullptr;
             g->worker_busy = true;
         }
         const auto began = Clock::now();
@@ -1304,12 +1307,28 @@ void worker_main() {
         job->no_code = !built.ok && built.generated.error.rfind("none of the entry points is code", 0) == 0;
         job->seconds = lb::seconds_since(began);
         if (!job->upgrade) --g->priority_work;
+        bool again = false;
         {
             std::lock_guard lock(g->mutex);
-            job->state = built.ok ? kBuilt : kFailed;
-            g->done.push_back(job);
-            g->done_count = g->done.size();
+            g->running_upgrade = nullptr;
+            if (job->yielded.exchange(false)) {
+                job->cancel = false;   // a library it finished anyway is used
+                again = !built.ok;
+            }
+            if (again) {
+                job->state = kQueued;
+                g->queue.push_back(job);
+            } else {
+                job->state = built.ok ? kBuilt : kFailed;
+                g->done.push_back(job);
+                g->done_count = g->done.size();
+            }
             g->worker_busy = false;
+        }
+        if (again) {
+            std::error_code error;
+            if (!g->keep_work && !built.work.empty()) fs::remove_all(built.work, error);
+            if (g->verbose) say("the library of window 0x%08X (image %s) with the normal flags made way for a build the game may need: made again after it", job->base, job->name.c_str());
         }
     }
 }
@@ -1340,6 +1359,11 @@ void enqueue(const std::shared_ptr<BgJob> &job) {
             auto at = g->queue.begin();
             while (at != g->queue.end() && !(*at)->upgrade) ++at;
             g->queue.insert(at, job);
+            // The worker makes one library at a time, and an upgrade holds back its compilers while a build the game may need waits
+            // (priority_work): one under way would wait for this job, which waits for the worker. It ends and is made again after this.
+            // FFX-2 on an AYN Thor: the upgrade of the loader image at 0x01904000 was under way when the battle missed at 0x01B083E8,
+            // and the battle's library never came (the interpreter ran the whole battle).
+            if (g->running_upgrade && !g->running_upgrade->yielded.exchange(true)) g->running_upgrade->cancel = true;
         }
         if (!g->worker_started) {
             g->worker_started = true;
@@ -1460,8 +1484,19 @@ void finish_miss(const std::shared_ptr<BgJob> &job) {
         if (stale) {
             ++g->stale_runs;
             std::error_code error;
-            fs::remove(job->library, error);   // a later run would load it from the cache (where the code is never this again)
-            say("the translation of 0x%08X (image %s) made while the interpreter ran the code is of code memory no longer holds (%.1f s later): left out, the next miss there makes it again", first, job->name.c_str(), lb::seconds_since(job->queued));
+            // An image seen once is most likely never the same again (FFX's battle program): its library goes, and a marker says it was
+            // seen. The same image gone stale again in a later run is code the game runs for a moment every time (FFX-2 runs the same
+            // 2368 KiB at 0x01904000 for a few seconds at the start of every battle, and the translation of it was never in time): that
+            // library stays in the cache, and later runs serve the code from the start (the check words decide, as for any library).
+            const fs::path mark = g->cache / (lb::hex(g->stamp >> 32, 8) + "-stale-" + job->name + ".mark");
+            const bool again = fs::exists(mark, error);
+            if (again) fs::remove(mark, error);
+            else {
+                std::ofstream(mark) << "stale\n";
+                fs::remove(job->library, error);
+            }
+            say("the translation of 0x%08X (image %s) made while the interpreter ran the code is of code memory no longer holds (%.1f s later): left out, the next miss there makes it again%s", first, job->name.c_str(), lb::seconds_since(job->queued),
+                again ? " (the image went stale in an earlier run too: its library stays in the cache for later runs)" : "");
             return;
         }
         say("the library made in the background does not load (%s)", ps2::os::utf8(job->library.filename()).c_str());
@@ -1856,7 +1891,8 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
     std::error_code error;
     if (fs::is_directory(g->cache, error)) {
         const std::string mine = lb::hex(g->stamp >> 32, 8);
-        std::vector<fs::path> libraries;
+        std::vector<fs::path> libraries, stale_marks;
+        constexpr std::size_t kStaleMarks = 64;
         for (const auto &e : fs::directory_iterator(g->cache, error)) {
             std::string prefix;
             const std::string file = ps2::os::utf8(e.path().filename());
@@ -1868,12 +1904,22 @@ void start(std::span<const std::uint8_t> program, const std::string &cache, cons
                 } else {
                     fs::remove(e.path(), error);
                 }
+            } else if (e.is_regular_file() && file.size() > 18 && file.ends_with(".mark") && file.compare(8, 7, "-stale-") == 0) {
+                if (file.compare(0, 8, mine) == 0) stale_marks.push_back(e.path());   // finish_miss: an image that went stale once
+                else fs::remove(e.path(), error);
             } else if (e.is_regular_file() && is_cache_library(e.path(), prefix)) {
                 if (prefix == mine) libraries.push_back(e.path());
                 else fs::remove(e.path(), error);
             } else if (e.is_directory() && ps2::os::utf8(e.path().filename()).rfind("work-", 0) == 0) {
                 fs::remove_all(e.path(), error);  // a build the last run did not finish
             }
+        }
+        // A game whose loaded code never comes back the same leaves a marker for each image: the newest kStaleMarks stay.
+        if (stale_marks.size() > kStaleMarks) {
+            std::vector<std::pair<fs::file_time_type, fs::path>> by_time;
+            for (const fs::path &p : stale_marks) by_time.emplace_back(fs::last_write_time(p, error), p);
+            std::sort(by_time.begin(), by_time.end());
+            for (std::size_t k = 0; k + kStaleMarks < by_time.size(); ++k) fs::remove(by_time[k].second, error);
         }
         std::sort(libraries.begin(), libraries.end());
         for (const fs::path &p : libraries) {
