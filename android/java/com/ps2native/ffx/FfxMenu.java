@@ -1216,8 +1216,8 @@ final class FfxMenu extends FrameLayout {
         return out;
     }
 
-    /** FFX's text (US): 0x30-0x39 digits, 0x3A space, 0x41 apostrophe, 0x46 comma, 0x47 hyphen, 0x48 full stop, 0x50-0x69 A-Z,
-     *  0x70-0x89 a-z; 0x0A starts a two-byte colour code, which is left out. */
+    /** FFX's text (US): 0x30-0x39 digits, 0x3A space, 0x3B exclamation mark, 0x41 apostrophe, 0x46 comma, 0x47 hyphen, 0x48 full
+     *  stop, 0x4F question mark, 0x50-0x69 A-Z, 0x70-0x89 a-z; 0x0A starts a two-byte colour code, which is left out. */
     static String text(byte[] b, int from, int to) {
         StringBuilder s = new StringBuilder();
         for (int i = from; i < to; ++i) {
@@ -1234,6 +1234,8 @@ final class FfxMenu extends FrameLayout {
             else if (c == 0x48) s.append('.');
             else if (c == 0x45) s.append('+');
             else if (c == 0x3F) s.append('%');
+            else if (c == 0x3B) s.append('!');
+            else if (c == 0x4F) s.append('?');  // FFX-2's unknown enemies are "????"
         }
         return s.toString();
     }
